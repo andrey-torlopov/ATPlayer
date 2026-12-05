@@ -34,7 +34,7 @@ struct ATPlayerWidgetExtensionLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    if context.state.isPlaying {
+                    if context.state.showsRunningTimer {
                         Text(
                             timerInterval: playbackInterval(for: context.state),
                             countsDown: false
@@ -89,7 +89,7 @@ struct ATPlayerWidgetExtensionLiveActivity: Widget {
                     .accessibilityLabel(L10n.text(context.state.isPlaying ? "Музыка играет" : "На паузе", languageCode: context.state.languageCode ?? L10n.languageCode))
             } compactTrailing: {
                 Group {
-                    if context.state.isPlaying {
+                    if context.state.showsRunningTimer {
                         Text(
                             timerInterval: playbackInterval(for: context.state),
                             countsDown: false
@@ -137,7 +137,7 @@ struct ATPlayerWidgetExtensionLiveActivity: Widget {
                 Spacer()
             }
 
-            if context.state.isPlaying {
+            if context.state.showsRunningTimer {
                 ProgressView(
                     timerInterval: interval,
                     countsDown: false
@@ -156,7 +156,7 @@ struct ATPlayerWidgetExtensionLiveActivity: Widget {
             }
 
             HStack {
-                if context.state.isPlaying {
+                if context.state.showsRunningTimer {
                     Text(timerInterval: interval, countsDown: false)
                         .font(.caption2)
                         .monospacedDigit()
@@ -172,7 +172,7 @@ struct ATPlayerWidgetExtensionLiveActivity: Widget {
 
                 HStack(spacing: 0) {
                     Text("−")
-                    if context.state.isPlaying {
+                    if context.state.showsRunningTimer {
                         Text(timerInterval: interval, countsDown: true)
                     } else {
                         Text(formattedTime(max(0, context.state.duration - context.state.currentTime)))

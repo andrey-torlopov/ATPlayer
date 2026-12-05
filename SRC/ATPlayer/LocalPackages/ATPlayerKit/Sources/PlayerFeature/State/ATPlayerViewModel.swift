@@ -44,6 +44,13 @@ public final class ATPlayerViewModel: ObservableObject {
     private var playbackErrorCancellable: AnyCancellable?
     private var playbackRequestID = UUID()
     private var pendingPlaybackRequestID: UUID?
+    private var activeResourceRequestID: UUID?
+    private var finishedWhileStarting: UUID?
+    private var outputStart: Task<Void, Error>?
+    private var outputStartRequestID: UUID?
+    private var recoveryGraph: UInt?
+    private var consecutiveOutputFailures = 0
+    private var automaticRebuildAttempted = false
     private var importTask: Task<Void, Never>?
     private var playbackQueue = PlaybackQueue()
     private var playbackModeRevision: UInt = 0
@@ -53,6 +60,7 @@ public final class ATPlayerViewModel: ObservableObject {
     private var preparationTask: Task<CachedAudioLease, Error>?
     private var radioPreparationTask: Task<Void, Never>?
     private var radioRequestID: UUID?
+    private var finishedBeforeRadioCommit: UUID?
     private var radioTargetID: UUID?
     private var radioRequest: PlaybackRequest?
     private var radioRequestSource: PlaybackSource?
@@ -85,6 +93,8 @@ public final class ATPlayerViewModel: ObservableObject {
         case playlists
         case folder(FolderQueue)
 
+        var diagnosticName: String { folderID == nil ? "playlist" : "folder" }
+
         var folderID: UUID? {
             if case let .folder(queue) = self { return queue.source.id }
             return nil
@@ -95,6 +105,11 @@ public final class ATPlayerViewModel: ObservableObject {
         case selection(UUID, PlaybackSource)
         case adjacent(PlaybackQueue.Direction)
         case finished
+
+        var isUserInitiated: Bool {
+            if case .finished = self { return false }
+            return true
+        }
     }
 
     public init(
@@ -117,8 +132,12 @@ public final class ATPlayerViewModel: ObservableObject {
         radioSettings = radioPreferences.load()
         audio.applyRadioSettings(radioSettings)
         nowPlaying.handleCommand = { [weak self] command in
-            Task { @MainActor [weak self] in
-                await self?.performPlaybackCommand(command)
+            // Start the decision in delivery order. A later Pause can still cancel a
+            // pending session activation or file open at its first suspension point.
+            if #available(iOS 26, *) {
+                Task.immediate { @MainActor in await self?.performPlaybackCommand(command) }
+            } else {
+                Task { @MainActor in await self?.performPlaybackCommand(command) }
             }
         }
         if let savedMode = defaults.string(forKey: "playbackMode")
@@ -152,33 +171,40 @@ public final class ATPlayerViewModel: ObservableObject {
         playbackService.onTransportCancelled = { [weak self] in
             self?.cancelRadioPreparation()
         }
+        playbackService.onExternalTransportCancellation = { [weak self] in
+            self?.invalidatePreparation()
+        }
         setupPlaybackPresentation()
         playbackErrorCancellable = playbackState.$playbackError
             .compactMap { $0 }
             .sink { [weak self] message in
-                self?.importError = message
+                // A user start reports its final outcome after the bounded recovery.
+                guard let self, self.outputStartRequestID == nil else { return }
+                self.importError = message
             }
         reloadSections()
     }
 
     deinit {
+        outputStart?.cancel()
         preparationTask?.cancel()
         radioPreparationTask?.cancel()
         // Avoid isolated-deinit backdeployment on iOS 26.0–26.3. Capture resources,
         // never self, while still releasing audio and its grants on the UI actor.
-        let cleanup: @MainActor @Sendable () -> Void = { [playbackService, activeLease, folderAccess, activeScopedURL, radioPending] in
+        let cleanup: @MainActor @Sendable () -> Void = { [playbackService, activeLease, folderAccess, mediaAccess, activeScopedURL, radioPending] in
             playbackService.onTrackStarted = nil
             playbackService.onTrackReleased = nil
+            playbackService.onExternalTransportCancellation = nil
             playbackService.onTransportCancelled = nil
             playbackService.stop()
             if let lease = activeLease, let access = folderAccess {
                 Task { await access.release(lease) }
             }
-            activeScopedURL?.stopAccessingSecurityScopedResource()
+            mediaAccess.releaseAccess(to: activeScopedURL)
             if let lease = radioPending?.lease, let access = folderAccess {
                 Task { await access.release(lease) }
             }
-            radioPending?.scopedURL?.stopAccessingSecurityScopedResource()
+            mediaAccess.releaseAccess(to: radioPending?.scopedURL)
         }
         if Thread.isMainThread {
             MainActor.assumeIsolated { cleanup() }
@@ -195,6 +221,7 @@ public final class ATPlayerViewModel: ObservableObject {
         playbackService.onTrackStarted = nil
         playbackService.onTrackReleased = nil
         playbackService.onTransportCancelled = nil
+        playbackService.onExternalTransportCancellation = nil
     }
 
     func reloadSections() {
@@ -395,7 +422,15 @@ public final class ATPlayerViewModel: ObservableObject {
         }
     }
 
+    private func cancelPendingOutputStart() {
+        outputStart?.cancel()
+        outputStart = nil
+        outputStartRequestID = nil
+    }
+
     private func invalidatePreparation() {
+        finishedWhileStarting = nil
+        cancelPendingOutputStart()
         cancelRadioPreparation()
         playbackRequestID = UUID()
         pendingPlaybackRequestID = nil
@@ -406,7 +441,8 @@ public final class ATPlayerViewModel: ObservableObject {
     }
 
     private func handleTrackFinished() {
-        if radioRequestID != nil {
+        if let radioRequestID {
+            finishedBeforeRadioCommit = radioRequestID
             // The already prepared transaction owns EOF. A delayed candidate
             // keeps the committed selection and exposes preparation after EOF.
             if let id = radioTargetID, let source = radioRequestSource {
@@ -414,7 +450,12 @@ public final class ATPlayerViewModel: ObservableObject {
             }
             return
         }
-        guard pendingPlaybackRequestID == nil, let selectedTrackID else { return }
+        if let pending = pendingPlaybackRequestID {
+            // A very short file may finish as the confirmed cold start returns to its caller.
+            if pending == activeResourceRequestID { finishedWhileStarting = pending }
+            return
+        }
+        guard let selectedTrackID else { return }
         let finishedRequestID = playbackRequestID
         Task { [weak self] in
             guard let self, self.playbackRequestID == finishedRequestID,
@@ -425,6 +466,7 @@ public final class ATPlayerViewModel: ObservableObject {
     }
 
     func togglePlayback() {
+        PlaybackTrace.event("ui.command action=toggle")
         playbackService.reconcilePlaybackState()
         if pendingPlaybackRequestID != nil || playbackState.isPlaying || playbackState.isStarting {
             pausePlayback()
@@ -441,30 +483,108 @@ public final class ATPlayerViewModel: ObservableObject {
     private func beginResumePlayback() -> Task<Void, Never>? {
         playbackService.reconcilePlaybackState()
         guard pendingPlaybackRequestID == nil, !playbackState.isPlaying, !playbackState.isStarting else { return nil }
-        playbackRequestID = UUID()
+        let id = UUID()
+        playbackRequestID = id
         pendingPlaybackRequestID = nil
+        let source = playbackSource
         if playbackState.duration > 0 {
             if playbackService.supportsPreparedTransitions,
                playbackState.currentTime >= playbackState.duration {
-                return Task { await playRequest(.finished) }
+                return Task {
+                    guard playbackRequestID == id else { return }
+                    await playRequest(.finished)
+                }
             }
-            // Mark the start synchronously so a second tap can cancel it.
-            let start = playbackService.play()
+            // Acquire the start synchronously so a second tap can cancel it.
+            let resume = { [playbackService] in
+                PlaybackTrace.$requestID.withValue(id) { playbackService.play() }
+            }
+            outputStartRequestID = id
+            let first = resume()
+            outputStart = first
+            PlaybackTrace.event("resume requested id=\(id) track=\(selectedTrackID?.uuidString ?? "none") source=\(source.diagnosticName) elapsed=\(playbackState.currentTime)")
             return Task {
                 do {
-                    try await start?.value
+                    try await completeAudioStart(first, id: id, userInitiated: true, retry: resume)
+                    importError = nil
+                    beginRadioPrefetch()
                 } catch is CancellationError {
                     return
                 } catch {
-                    importError = playbackState.playbackError
+                    guard playbackRequestID == id else { return }
+                    importError = (error as? PlaybackOutputError)?.localizedDescription
+                        ?? playbackState.playbackError
                         ?? L10n.text("Не удалось продолжить воспроизведение. Повторите попытку.")
                 }
                 synchronizePlaybackPresentation(force: true)
-                beginRadioPrefetch()
             }
         }
         guard let track = selectedTrack else { return nil }
-        return Task { await play(track: track) }
+        return Task {
+            guard playbackRequestID == id else { return }
+            if selectedTrackID == track.id {
+                // A failed cold start retains the chosen folder/playlist and queue.
+                await playCandidates([track.id], source: source, request: .selection(track.id, source),
+                                     queue: playbackQueue, requestID: id)
+            } else {
+                await playRequest(.selection(track.id, source))
+            }
+        }
+    }
+
+    private func completeAudioStart(
+        _ first: Task<Void, Error>?, id: UUID, userInitiated: Bool,
+        retry: () -> Task<Void, Error>?
+    ) async throws {
+        guard playbackRequestID == id, !Task.isCancelled else {
+            first?.cancel()
+            throw CancellationError()
+        }
+        outputStartRequestID = id
+        defer {
+            if outputStartRequestID == id {
+                outputStartRequestID = nil
+                outputStart = nil
+            }
+        }
+        func wait(_ start: Task<Void, Error>?) async throws {
+            outputStart = start
+            try await withTaskCancellationHandler {
+                try await start?.value
+            } onCancel: { start?.cancel() }
+        }
+        do {
+            try await wait(first)
+        } catch {
+            guard playbackRequestID == id, !Task.isCancelled else { throw CancellationError() }
+            guard userInitiated, let failure = error as? PlaybackOutputError,
+                  failure.isRecoverableGraphFailure else {
+                if userInitiated, !(error is CancellationError) { consecutiveOutputFailures = 0 }
+                throw error
+            }
+            if recoveryGraph != playbackService.graphGeneration {
+                recoveryGraph = playbackService.graphGeneration
+                consecutiveOutputFailures = 0
+                automaticRebuildAttempted = false
+            }
+            consecutiveOutputFailures += 1
+            PlaybackTrace.event("output failure id=\(id) graph=\(playbackService.graphGeneration) count=\(consecutiveOutputFailures) stage=\(failure.stage.rawValue)")
+            guard consecutiveOutputFailures >= 2, !automaticRebuildAttempted else { throw error }
+            automaticRebuildAttempted = true
+            playbackService.rebuildAudioGraph()
+            recoveryGraph = playbackService.graphGeneration
+            guard playbackRequestID == id, !Task.isCancelled else { throw CancellationError() }
+            PlaybackTrace.event("output retry id=\(id) graph=\(playbackService.graphGeneration)")
+            try await wait(retry())
+        }
+        guard playbackRequestID == id, !Task.isCancelled else { throw CancellationError() }
+        if playbackState.isPlaying || finishedWhileStarting == id { recordSuccessfulStart() }
+    }
+
+    private func recordSuccessfulStart() {
+        recoveryGraph = playbackService.graphGeneration
+        consecutiveOutputFailures = 0
+        automaticRebuildAttempted = false
     }
 
     private func pausePlayback() {
@@ -476,6 +596,17 @@ public final class ATPlayerViewModel: ObservableObject {
 
     public func performPlaybackCommand(_ command: PlaybackCommand) async {
         playbackService.reconcilePlaybackState()
+        let pending = pendingPlaybackRequestID != nil
+        let playing = playbackState.isPlaying
+        let starting = playbackState.isStarting
+        let selected = selectedTrackID?.uuidString ?? "-"
+        let decision: String
+        switch command {
+        case .toggle: decision = pending || playing || starting ? "pause" : "resume"
+        case .play: decision = pending || playing || starting ? "alreadyActive" : "resume"
+        default: decision = command.traceName
+        }
+        PlaybackTrace.event("model.command action=\(command.traceName) decision=\(decision) track=\(selected) playing=\(playing) starting=\(starting) pending=\(pending)")
         switch command {
         case .play:
             await resumePlayback()
@@ -572,17 +703,31 @@ public final class ATPlayerViewModel: ObservableObject {
             if candidates.isEmpty { activityService.endActivity() }
         }
         guard !candidates.isEmpty else { return }
-        if playbackService.supportsPreparedTransitions, playbackState.duration > 0 {
+        cancelPendingOutputStart()
+        if playbackState.isStarting { playbackService.pause() }
+        if playbackService.canScheduleReplacement {
             await startRadioRequest(candidates, source: source, request: request,
                                     queue: requestQueue, prefetch: false)
             return
         }
         cancelRadioPreparation()
-        await playCandidates(candidates, source: source, request: request)
+        await playCandidates(candidates, source: source, request: request, queue: requestQueue)
     }
 
-    private func playCandidates(_ candidateIDs: [UUID], source: PlaybackSource, request: PlaybackRequest) async {
-        let requestID = UUID()
+    private func playCandidates(
+        _ candidateIDs: [UUID], source: PlaybackSource, request: PlaybackRequest,
+        queue: PlaybackQueue, requestID: UUID = UUID()
+    ) async {
+        PlaybackTrace.event("select dispatch id=\(requestID) source=\(source.diagnosticName) path=cold")
+        await PlaybackTrace.$requestID.withValue(requestID) {
+            await loadCandidates(candidateIDs, source: source, request: request, queue: queue, requestID: requestID)
+        }
+    }
+
+    private func loadCandidates(
+        _ candidateIDs: [UUID], source: PlaybackSource, request: PlaybackRequest,
+        queue: PlaybackQueue, requestID: UUID
+    ) async {
         let modeRevision = playbackModeRevision
         preparationTask?.cancel()
         preparationTask = nil
@@ -595,6 +740,11 @@ public final class ATPlayerViewModel: ObservableObject {
                 pendingFolderSourceID = nil
                 preparingTrackTitle = nil
                 preparationTask = nil
+                synchronizePlaybackPresentation()
+                if finishedWhileStarting == requestID {
+                    finishedWhileStarting = nil
+                    handleTrackFinished()
+                }
             }
         }
         var replacedActiveFile = false
@@ -611,6 +761,8 @@ public final class ATPlayerViewModel: ObservableObject {
             var scopedURL: URL?
             var candidateLease: CachedAudioLease?
             var beganLoading = false
+            var stage = source.folderID == nil ? "resolveBookmark" : "prepareFolder"
+            PlaybackTrace.event("select id=\(requestID) track=\(candidateID) source=\(source.diagnosticName) path=cold stage=\(stage)")
             preparingTrackTitle = track.displayName
             do {
                 let resourceURL: URL
@@ -628,11 +780,14 @@ public final class ATPlayerViewModel: ObservableObject {
                     let resource = try resolvedResource(for: track)
                     scopedURL = resource.scopedURL
                     resourceURL = resource.url
-                    let downloaded = await downloadFromiCloud(
-                        resource.url, requestID: requestID, modeRevision: modeRevision
-                    )
+                    stage = "ensureDownloaded"
+                    let downloaded = try await mediaAccess.ensureDownloaded(resource.url) { [weak self] in
+                        guard let self else { return false }
+                        return self.playbackRequestID == requestID && self.playbackModeRevision == modeRevision
+                            && !Task.isCancelled
+                    }
                     guard downloaded else {
-                        scopedURL?.stopAccessingSecurityScopedResource()
+                        mediaAccess.releaseAccess(to: scopedURL)
                         scopedURL = nil
                         guard playbackRequestID == requestID, !Task.isCancelled else { return }
                         if modeRevision != playbackModeRevision { await playRequest(request); return }
@@ -641,18 +796,18 @@ public final class ATPlayerViewModel: ObservableObject {
                     }
                 }
                 guard playbackRequestID == requestID, !Task.isCancelled else {
-                    scopedURL?.stopAccessingSecurityScopedResource()
+                    mediaAccess.releaseAccess(to: scopedURL)
                     if let lease = candidateLease { await folderAccess?.release(lease) }
                     return
                 }
                 if modeRevision != playbackModeRevision {
-                    scopedURL?.stopAccessingSecurityScopedResource()
+                    mediaAccess.releaseAccess(to: scopedURL)
                     if let lease = candidateLease { await folderAccess?.release(lease) }
                     await playRequest(request)
                     return
                 }
                 guard let currentTrack = sourceTracks(source).first(where: { $0.id == candidateID }) else {
-                    scopedURL?.stopAccessingSecurityScopedResource()
+                    mediaAccess.releaseAccess(to: scopedURL)
                     if let lease = candidateLease { await folderAccess?.release(lease) }
                     continue
                 }
@@ -667,19 +822,26 @@ public final class ATPlayerViewModel: ObservableObject {
                 // Own the access grant before activation suspends. A newer
                 // request can then stop this file and release its grant safely.
                 activeScopedURL = scopedURL
+                activeResourceRequestID = requestID
                 scopedURL = nil
                 selectedTrackID = currentTrack.id
                 let isExplicitSelection: Bool
                 if case .selection = request { isExplicitSelection = true } else { isExplicitSelection = false }
-                updatePlaybackQueue(
-                    startingAt: currentTrack,
-                    restart: isExplicitSelection || !playbackQueue.orderedIDs.contains(currentTrack.id)
-                )
+                playbackQueue = queue
+                updatePlaybackQueue(startingAt: currentTrack)
                 currentTrackTitle = currentTrack.displayName
                 nowPlayingArtwork = currentTrack.artwork
-                try await playbackService.loadAndPlay(url: resourceURL)
+                stage = "openFile"
+                let load = { [playbackService] in
+                    Task { @MainActor in
+                        try Task.checkCancellation()
+                        try await playbackService.loadAndPlay(url: resourceURL, userInitiated: request.isUserInitiated)
+                    }
+                }
+                try await completeAudioStart(load(), id: requestID, userInitiated: request.isUserInitiated, retry: load)
                 try Task.checkCancellation()
                 guard playbackRequestID == requestID else { return }
+                PlaybackTrace.event("start confirmed id=\(requestID) track=\(candidateID) source=\(source.diagnosticName) path=cold")
                 importError = nil
                 recordRadioHistory(currentTrack.id, explicit: isExplicitSelection)
                 if case .playlists = source, currentTrack.isCorrupted {
@@ -693,9 +855,14 @@ public final class ATPlayerViewModel: ObservableObject {
                 beginRadioPrefetch()
                 return
             } catch {
-                scopedURL?.stopAccessingSecurityScopedResource()
+                mediaAccess.releaseAccess(to: scopedURL)
                 if let lease = candidateLease { await folderAccess?.release(lease) }
-                guard playbackRequestID == requestID else { return }
+                guard playbackRequestID == requestID else {
+                    if beganLoading, activeResourceRequestID == requestID, playbackState.duration == 0 {
+                        stopActiveScopedURLIfNeeded()
+                    }
+                    return
+                }
                 // Seek/pause may supersede only the audio start while keeping
                 // the selected file. Do not stop that newer playback request.
                 if error is CancellationError, !Task.isCancelled { return }
@@ -704,31 +871,61 @@ public final class ATPlayerViewModel: ObservableObject {
                     stopActiveScopedURLIfNeeded()
                 }
                 guard !Task.isCancelled else { return }
+                traceFileFailure(error, stage: stage, id: requestID, track: candidateID, source: source)
+                if let output = error as? PlaybackOutputError {
+                    importError = output.localizedDescription
+                    synchronizePlaybackPresentation(force: true)
+                    return
+                }
                 if let playbackError = error as? PlaybackError {
                     switch playbackError {
                     case .audioUnavailable:
-                        resetPlayback()
-                        importError = L10n.text("Не удалось запустить аудиовыход. Попробуйте воспроизведение ещё раз.")
+                        importError = playbackError.localizedDescription
+                        synchronizePlaybackPresentation(force: true)
                         return
                     case .invalidAudioFile:
                         if case .playlists = source { markCorrupted(track) }
                     }
                 }
-                failureMessage = source.folderID == nil
-                    ? L10n.format("Не удалось воспроизвести «%@». Проверьте файл или повторите импорт.", title)
-                    : (error as? FolderAccessError)?.localizedDescription
-                        ?? L10n.format("Не удалось подготовить «%@». Проверьте сеть, свободное место и доступ к папке; затем обновите список.", title)
+                failureMessage = fileFailureMessage(error, title: title, source: source)
             }
         }
         guard playbackRequestID == requestID, !Task.isCancelled else { return }
-        // A failed new folder preparation must not interrupt the previous file.
-        if case .selection = request, source.folderID != nil, !replacedActiveFile,
+        if request.isUserInitiated { consecutiveOutputFailures = 0 }
+        // An unavailable new selection keeps the previous reader and position.
+        if case .selection = request, !replacedActiveFile,
            playbackState.duration > 0 {
             importError = failureMessage
         } else {
             resetPlayback()
             importError = failureMessage
         }
+    }
+
+    private func traceFileFailure(_ error: Error, stage: String, id: UUID, track: UUID, source: PlaybackSource) {
+        let output = error as? PlaybackOutputError
+        let cause = error as NSError
+        let domain = output?.systemDomain ?? cause.domain
+        let code = output?.systemCode ?? cause.code
+        PlaybackTrace.event("start failed id=\(id) track=\(track) source=\(source.diagnosticName) stage=\(output?.stage.rawValue ?? stage) domain=\(domain) code=\(code)")
+    }
+
+    private func fileFailureMessage(_ error: Error, title: String, source: PlaybackSource) -> String {
+        if let folder = error as? FolderAccessError { return folder.localizedDescription }
+        if let cloud = error as? MediaResourceError { return cloud.localizedDescription }
+        if let file = error as? PlaybackError { return file.localizedDescription }
+        let cause = error as NSError
+        if cause.domain == NSCocoaErrorDomain {
+            if cause.code == CocoaError.fileReadNoPermission.rawValue {
+                return L10n.format("Нет доступа к «%@». Выберите файл повторно.", title)
+            }
+            if cause.code == CocoaError.fileReadNoSuchFile.rawValue || cause.code == CocoaError.fileNoSuchFile.rawValue {
+                return L10n.format("Файл «%@» недоступен. Повторите импорт или дождитесь загрузки.", title)
+            }
+        }
+        return source.folderID == nil
+            ? L10n.format("Не удалось воспроизвести «%@». Проверьте файл или повторите импорт.", title)
+            : L10n.format("Не удалось подготовить «%@». Проверьте сеть, свободное место и доступ к папке; затем обновите список.", title)
     }
 
     func seek(to time: TimeInterval) {
@@ -794,6 +991,7 @@ public final class ATPlayerViewModel: ObservableObject {
     ) {
         cancelRadioPreparation()
         let id = UUID()
+        PlaybackTrace.event("select dispatch id=\(id) source=\(source.diagnosticName) path=prepared prefetch=\(prefetch)")
         radioRequestID = id
         radioTargetID = candidates.first
         radioRequest = request
@@ -808,7 +1006,9 @@ public final class ATPlayerViewModel: ObservableObject {
             pendingFolderSourceID = source.folderID
         }
         radioPreparationTask = Task { [weak self] in
-            await self?.prepareRadioCandidates(candidates, source: source, request: request, id: id)
+            await PlaybackTrace.$requestID.withValue(id) {
+                await self?.prepareRadioCandidates(candidates, source: source, request: request, id: id)
+            }
         }
     }
 
@@ -824,6 +1024,8 @@ public final class ATPlayerViewModel: ObservableObject {
             var scopedURL: URL?
             var lease: CachedAudioLease?
             var handle: AudioPreparedTrack?
+            var stage = source.folderID == nil ? "resolveBookmark" : "prepareFolder"
+            PlaybackTrace.event("select id=\(id) track=\(candidateID) source=\(source.diagnosticName) path=prepared prefetch=\(radioIsPrefetch) stage=\(stage)")
             do {
                 let url: URL
                 if case let .folder(queue) = source {
@@ -840,13 +1042,18 @@ public final class ATPlayerViewModel: ObservableObject {
                     let resource = try resolvedResource(for: track)
                     scopedURL = resource.scopedURL
                     url = resource.url
+                    stage = "ensureDownloaded"
                     let downloaded = try await mediaAccess.ensureDownloaded(url) { [weak self] in
                         self?.radioRequestID == id && !Task.isCancelled
                     }
-                    guard downloaded else { throw PlaybackError.invalidAudioFile }
+                    guard downloaded else {
+                        guard radioRequestID == id, !Task.isCancelled else { throw CancellationError() }
+                        throw MediaResourceError.cloudDownloadFailed(fileName: track.title)
+                    }
                 }
                 try Task.checkCancellation()
                 guard radioRequestID == id else { throw CancellationError() }
+                stage = "openFile"
                 let prepared = try await playbackService.prepareTrack(url: url, requestID: id)
                 handle = prepared
                 try Task.checkCancellation()
@@ -864,6 +1071,7 @@ public final class ATPlayerViewModel: ObservableObject {
                 lease = nil
                 let atEnd: Bool
                 if case .finished = request { atEnd = true } else { atEnd = false }
+                stage = "scheduleReplacement"
                 try playbackService.scheduleReplacement(prepared, atEnd: atEnd)
                 return
             } catch {
@@ -872,39 +1080,64 @@ public final class ATPlayerViewModel: ObservableObject {
                     radioPending = nil
                     releaseRadioResources(pending)
                 }
-                scopedURL?.stopAccessingSecurityScopedResource()
+                mediaAccess.releaseAccess(to: scopedURL)
                 if let lease { await folderAccess?.release(lease) }
                 guard radioRequestID == id else { return }
                 if error is CancellationError || Task.isCancelled {
                     cancelRadioPreparation()
                     return
                 }
-                // Output failures never label a user's music corrupted.
-                if let playbackError = error as? PlaybackError, case .audioUnavailable = playbackError {
+                traceFileFailure(error, stage: stage, id: id, track: candidateID, source: source)
+                if let preparation = error as? AudioPreparationError, case .outputNotReady = preparation {
+                    let isManual = !radioIsPrefetch
+                    let reachedEOF = finishedBeforeRadioCommit == id
+                    let queue = radioRequestQueue ?? playbackQueue
+                    // This is the current preparation task. Transfer its caller's cancellation
+                    // to the cold start instead of cancelling ourselves during teardown.
+                    radioPreparationTask = nil
                     cancelRadioPreparation()
-                    importError = playbackError.localizedDescription
+                    if isManual || reachedEOF {
+                        PlaybackTrace.event("replacement fallback id=\(id) track=\(candidateID) source=\(source.diagnosticName)")
+                        await playCandidates([candidateID], source: source, request: request, queue: queue, requestID: id)
+                    }
                     return
                 }
-                failureMessage = L10n.format(
-                    "Не удалось воспроизвести «%@». Проверьте файл или повторите импорт.", track.title
-                )
+                if let output = error as? PlaybackError, case .audioUnavailable = output {
+                    let shouldReport = !radioIsPrefetch
+                    cancelRadioPreparation()
+                    if shouldReport {
+                        consecutiveOutputFailures = 0
+                        importError = output.localizedDescription
+                    }
+                    return
+                }
+                failureMessage = fileFailureMessage(error, title: track.title, source: source)
             }
         }
         guard radioRequestID == id else { return }
         let wasPrefetch = radioIsPrefetch
+        let reachedEOF = finishedBeforeRadioCommit == id
         cancelRadioPreparation()
         // A failed speculative candidate does not disturb the playing track or
         // show a premature alert. EOF uses the existing finite fallback search.
-        if !wasPrefetch || !playbackState.isPlaying { importError = failureMessage }
+        if !wasPrefetch {
+            if request.isUserInitiated { consecutiveOutputFailures = 0 }
+            importError = failureMessage
+        } else if reachedEOF {
+            importError = failureMessage
+        }
     }
 
     private func commitRadioTrack(_ handle: AudioPreparedTrack) {
         guard let pending = radioPending, pending.handle == handle,
               radioRequestID == handle.requestID else { return }
+        recordSuccessfulStart()
+        PlaybackTrace.event("start confirmed id=\(handle.requestID) track=\(pending.track.id) source=\(pending.source.diagnosticName) path=prepared")
         // onTrackStarted guarantees the previous reader has stopped. Its grants
         // and the new track's grants are intentionally distinct until this point.
         stopActiveScopedURLIfNeeded()
         activeScopedURL = pending.scopedURL
+        activeResourceRequestID = handle.requestID
         activeLease = pending.lease
         activeRadioHandle = handle
         radioPending = nil
@@ -928,6 +1161,7 @@ public final class ATPlayerViewModel: ObservableObject {
         pendingFolderSourceID = nil
         preparingTrackTitle = nil
         radioRequestID = nil
+        finishedBeforeRadioCommit = nil
         radioTargetID = nil
         radioRequest = nil
         radioRequestSource = nil
@@ -972,7 +1206,7 @@ public final class ATPlayerViewModel: ObservableObject {
     }
 
     private func releaseRadioResources(_ track: PendingRadioTrack) {
-        track.scopedURL?.stopAccessingSecurityScopedResource()
+        mediaAccess.releaseAccess(to: track.scopedURL)
         if let lease = track.lease, let access = folderAccess {
             Task { await access.release(lease) }
         }
@@ -988,6 +1222,7 @@ public final class ATPlayerViewModel: ObservableObject {
         playbackService.reconcilePlaybackState()
         let id = radioRequestID
         radioRequestID = nil
+        finishedBeforeRadioCommit = nil
         radioTargetID = nil
         radioRequest = nil
         radioRequestSource = nil
@@ -1171,17 +1406,19 @@ public final class ATPlayerViewModel: ObservableObject {
         }
         let time = playbackState.currentTime.isFinite
             ? min(duration, max(0, playbackState.currentTime)) : 0
+        let playing = isPlaying ?? playbackState.isPlaying
+        // The synchronous pause notification can precede the adapter's clock update.
+        let advances = playing && (!playbackService.supportsPreparedTransitions || playbackState.advancesTrackTime)
         let snapshot = PlaybackSnapshot(
             trackID: selectedTrackID,
             title: track.displayName,
             artist: track.displayArtist ?? "",
             duration: duration,
             currentTime: time,
-            isPlaying: isPlaying ?? playbackState.isPlaying,
+            isPlaying: playing,
             canPlayPrevious: canPlayPrevious,
             canPlayNext: canPlayNext,
-            advancesTrackTime: playbackService.supportsPreparedTransitions
-                ? playbackState.advancesTrackTime : (isPlaying ?? playbackState.isPlaying)
+            advancesTrackTime: advances
         )
         nowPlayingService.update(snapshot, force: force)
         activityService.synchronize(
@@ -1264,13 +1501,9 @@ public final class ATPlayerViewModel: ObservableObject {
         }
     }
 
-    private func downloadFromiCloud(_ url: URL, requestID: UUID? = nil, modeRevision: UInt? = nil) async -> Bool {
+    private func downloadFromiCloud(_ url: URL) async -> Bool {
         do {
-            return try await mediaAccess.ensureDownloaded(url) { [weak self] in
-                guard let self else { return false }
-                return !Task.isCancelled && (requestID == nil || requestID == self.playbackRequestID)
-                    && (modeRevision == nil || modeRevision == self.playbackModeRevision)
-            }
+            return try await mediaAccess.ensureDownloaded(url) { !Task.isCancelled }
         } catch {
             importError = error.localizedDescription
             return false
@@ -1291,11 +1524,12 @@ public final class ATPlayerViewModel: ObservableObject {
     }
 
     private func stopActiveScopedURLIfNeeded() {
+        activeResourceRequestID = nil
         if let lease = activeLease, let access = folderAccess {
             activeLease = nil
             Task { await access.release(lease) }
         }
-        activeScopedURL?.stopAccessingSecurityScopedResource()
+        mediaAccess.releaseAccess(to: activeScopedURL)
         activeScopedURL = nil
     }
 

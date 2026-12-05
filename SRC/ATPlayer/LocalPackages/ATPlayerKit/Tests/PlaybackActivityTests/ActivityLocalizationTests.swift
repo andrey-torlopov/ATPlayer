@@ -24,8 +24,25 @@ final class ActivityLocalizationTests: XCTestCase {
         XCTAssertEqual(state.trackTitle, "Existing track")
         XCTAssertEqual(state.currentTime, 45)
         XCTAssertTrue(state.isPlaying)
+        XCTAssertNil(state.advancesTrackTime)
+        XCTAssertTrue(state.showsRunningTimer)
         XCTAssertFalse(state.canPlayPrevious)
         XCTAssertTrue(state.canPlayNext)
+    }
+
+    func testWidgetTimerRequiresPlaybackAndAnAdvancingClock() {
+        let cases: [(playing: Bool, advances: Bool?, runs: Bool)] = [
+            (false, nil, false), (false, false, false), (false, true, false),
+            (true, nil, true), (true, false, false), (true, true, true)
+        ]
+        for value in cases {
+            let state = ATPlayerActivityAttributes.ContentState(
+                trackID: UUID(), trackTitle: "Track", artistName: "", duration: 180, currentTime: 45,
+                isPlaying: value.playing, playbackStartDate: .now, canPlayPrevious: false,
+                canPlayNext: true, advancesTrackTime: value.advances
+            )
+            XCTAssertEqual(state.showsRunningTimer, value.runs)
+        }
     }
 
     func testSelectedLanguageSurvivesActivityStateEncoding() throws {

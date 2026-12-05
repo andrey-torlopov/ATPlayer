@@ -1,6 +1,8 @@
 import Foundation
 import MediaPlayer
 import PlaybackDomain
+import UIKit
+import os
 
 @MainActor
 public final class NowPlayingService: NowPlayingPresenting {
@@ -10,6 +12,9 @@ public final class NowPlayingService: NowPlayingPresenting {
     private var registrations: [(command: MPRemoteCommand, target: Any)] = []
     private var latestSnapshot: PlaybackSnapshot?
     private var publishedSnapshot: PlaybackSnapshot?
+    // MediaPlayer may invoke handlers concurrently. Admission and main-queue submission
+    // are one operation so the start of a later Pause cannot overtake the preceding Play.
+    private nonisolated let acceptsCommands = OSAllocatedUnfairLock(initialState: false)
     private var publishedAt: TimeInterval = 0
 
     public init() {
@@ -87,7 +92,13 @@ public final class NowPlayingService: NowPlayingPresenting {
         if !state.artist.isEmpty {
             info[MPMediaItemPropertyArtist] = state.artist
         }
+        let transportChanged = publishedSnapshot?.trackID != state.trackID
+            || publishedSnapshot?.isPlaying != state.isPlaying
+            || publishedSnapshot?.advancesTrackTime != state.advancesTrackTime
         infoCenter.nowPlayingInfo = info
+        if transportChanged {
+            PlaybackTrace.event("nowPlaying.publish track=\(state.trackID) playing=\(state.isPlaying) rate=\(state.advancesTrackTime ? 1 : 0) elapsed=\(state.currentTime)")
+        }
         publishedSnapshot = state
         publishedAt = now
     }
@@ -99,10 +110,12 @@ public final class NowPlayingService: NowPlayingPresenting {
         publishedAt = 0
         updateCommandAvailability(nil)
         infoCenter.nowPlayingInfo = nil
+        PlaybackTrace.event("nowPlaying.clear")
     }
 
     private func updateCommandAvailability(_ snapshot: PlaybackSnapshot?) {
         let hasTrack = snapshot != nil
+        acceptsCommands.withLock { $0 = hasTrack }
         commandCenter.playCommand.isEnabled = hasTrack
         commandCenter.pauseCommand.isEnabled = hasTrack
         commandCenter.togglePlayPauseCommand.isEnabled = hasTrack
@@ -117,16 +130,23 @@ public final class NowPlayingService: NowPlayingPresenting {
     }
 
     private func perform(_ command: PlaybackCommand) {
-        guard let state = latestSnapshot else { return }
+        guard let state = latestSnapshot, let handleCommand else {
+            PlaybackTrace.event("remote.dropped action=\(command.traceName) reason=noCurrentItem")
+            return
+        }
+        let appState = UIApplication.shared.applicationState
+        let phase = appState == .active ? "active" : (appState == .background ? "background" : "inactive")
+        PlaybackTrace.event("remote.dispatch action=\(command.traceName) scene=\(phase) track=\(state.trackID) playing=\(state.isPlaying)")
         switch command {
         case .previous where !state.canPlayPrevious, .next where !state.canPlayNext:
+            PlaybackTrace.event("remote.dropped action=\(command.traceName) reason=queueBoundary")
             return
         case let .seek(position):
             guard state.duration > 0 else { return }
             publishedSnapshot = nil
-            handleCommand?(.seek(min(state.duration, max(0, position))))
+            handleCommand(.seek(min(state.duration, max(0, position))))
         default:
-            handleCommand?(command)
+            handleCommand(command)
         }
     }
 
@@ -137,7 +157,7 @@ public final class NowPlayingService: NowPlayingPresenting {
         owner: NowPlayingService
     ) -> @Sendable (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         { [weak owner] _ in
-            enqueue(action, owner: owner)
+            owner?.receive(action) ?? .noActionableNowPlayingItem
         }
     }
 
@@ -147,19 +167,18 @@ public final class NowPlayingService: NowPlayingPresenting {
         { [weak owner] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent,
                   event.positionTime.isFinite else { return .commandFailed }
-            return enqueue(.seek(event.positionTime), owner: owner)
+            return owner?.receive(.seek(event.positionTime)) ?? .noActionableNowPlayingItem
         }
     }
 
-    private nonisolated static func enqueue(
-        _ command: PlaybackCommand,
-        owner: NowPlayingService?
-    ) -> MPRemoteCommandHandlerStatus {
-        guard let owner else { return .noActionableNowPlayingItem }
-        Task { @MainActor [weak owner] in
-            owner?.perform(command)
+    nonisolated func receive(_ command: PlaybackCommand) -> MPRemoteCommandHandlerStatus {
+        acceptsCommands.withLock { hasItem in
+            let event = PlaybackTrace.event("remote.received action=\(command.traceName) hasItem=\(hasItem)")
+            guard hasItem else { return .noActionableNowPlayingItem }
+            DispatchQueue.main.async { [weak self] in
+                PlaybackTrace.$commandID.withValue(event) { self?.perform(command) }
+            }
+            return .success
         }
-        // The request is accepted here; its current availability is rechecked on MainActor.
-        return .success
     }
 }

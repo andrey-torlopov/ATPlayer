@@ -29,6 +29,12 @@ public actor FolderAccessService: FolderAccessing {
         let entry: FolderEntry
     }
 
+    private struct CacheFailure: Error {
+        let stage: String
+        let cause: NSError
+        let reason: FolderAccessError
+    }
+
     private struct ActiveOperation {
         let sourceID: UUID?
         let cancel: @Sendable () -> Void
@@ -170,6 +176,21 @@ public actor FolderAccessService: FolderAccessing {
     }
 
     public func prepare(source: FolderSource, entry: FolderEntry, priority: FolderPreparationPriority) async throws -> CachedAudioLease {
+        do {
+            return try await prepareLease(source: source, entry: entry, priority: priority)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let failure = error as? CacheFailure
+            let cause = failure?.cause ?? error as NSError
+            if priority == .playback {
+                PlaybackTrace.event("folder.prepareFailed sourceID=\(source.id) trackID=\(entry.id) stage=\(failure?.stage ?? "prepareFolder") domain=\(cause.domain) code=\(cause.code)")
+            }
+            throw failure?.reason ?? (error as? FolderAccessError) ?? Self.translate(error)
+        }
+    }
+
+    private func prepareLease(source: FolderSource, entry: FolderEntry, priority: FolderPreparationPriority) async throws -> CachedAudioLease {
         try Task.checkCancellation()
         guard entry.kind == .audio,
               SupportedAudioFormats.contains(URL(fileURLWithPath: entry.name)) else {
@@ -187,6 +208,9 @@ public actor FolderAccessService: FolderAccessing {
                 record.accessedAt = .now
                 cache[lookupKey] = record
                 leases[lease.id] = lookupKey
+                if priority == .playback {
+                    PlaybackTrace.event("folder.cacheHit sourceID=\(source.id) trackID=\(entry.id) lease=\(lease.id)")
+                }
                 return lease
             }
             cache.removeValue(forKey: lookupKey)
@@ -233,6 +257,10 @@ public actor FolderAccessService: FolderAccessing {
                 leases[lease.id] = key
                 cacheAliases[requestedKey] = key
                 reservations.removeValue(forKey: operationID)
+                if priority == .playback {
+                    let result = lease.url == copied.url ? "localCopyReady" : "concurrentCacheHit"
+                    PlaybackTrace.event("folder.\(result) sourceID=\(source.id) trackID=\(entry.id) lease=\(lease.id) bytes=\(copied.bytes)")
+                }
                 return lease
             } catch {
                 Self.removeTemporaryFile(copied.url)
@@ -240,9 +268,7 @@ public actor FolderAccessService: FolderAccessing {
             }
         } catch {
             abandonReservation(operationID)
-            if error is CancellationError { throw error }
-            if let folderError = error as? FolderAccessError { throw folderError }
-            throw Self.translate(error)
+            throw error
         }
     }
 
@@ -303,7 +329,9 @@ public actor FolderAccessService: FolderAccessing {
                 if UUID(uuidString: stem) != nil { try FileManager.default.removeItem(at: url) }
             }
             cacheInitialized = true
-        } catch { throw FolderAccessError.cacheWriteFailed }
+        } catch {
+            throw CacheFailure(stage: "initializeCache", cause: error as NSError, reason: .cacheWriteFailed)
+        }
     }
 
     private func makeRoom(for requestedBytes: Int64, allowPlaybackOverflow: Bool = false) throws {
@@ -314,7 +342,9 @@ public actor FolderAccessService: FolderAccessing {
         for (key, record) in candidates where occupied > target {
             do { try FileManager.default.removeItem(at: record.url) }
             catch {
-                guard (error as? CocoaError)?.code == .fileNoSuchFile else { throw FolderAccessError.cacheWriteFailed }
+                guard (error as? CocoaError)?.code == .fileNoSuchFile else {
+                    throw CacheFailure(stage: "evictCache", cause: error as NSError, reason: .cacheWriteFailed)
+                }
             }
             occupied -= record.bytes
             cache.removeValue(forKey: key)
@@ -483,7 +513,11 @@ public actor FolderAccessService: FolderAccessing {
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
                       SupportedAudioFormats.contains(coordinatedURL) else { throw FolderAccessError.unsupportedFile }
                 if let size = values.fileSize, Int64(size) > maximumBytes { throw FolderAccessError.cacheCapacity }
-                guard FileManager.default.createFile(atPath: partial.path, contents: nil) else { throw FolderAccessError.cacheWriteFailed }
+                do {
+                    try Data().write(to: partial)
+                } catch {
+                    throw CacheFailure(stage: "createLocalCopy", cause: error as NSError, reason: .cacheWriteFailed)
+                }
                 let input = try FileHandle(forReadingFrom: coordinatedURL)
                 defer { try? input.close() }
                 let output = try FileHandle(forWritingTo: partial)
@@ -522,7 +556,7 @@ public actor FolderAccessService: FolderAccessing {
                     _ = try AudioFileValidator.validate(destination, checkCancellation: request.checkCancellation)
                 } catch {
                     try request.checkCancellation()
-                    throw FolderAccessError.unsupportedFile
+                    throw CacheFailure(stage: "validateLocalCopy", cause: error as NSError, reason: .unsupportedFile)
                 }
                 let actualEntry = FolderEntry(
                     id: entry.id, name: entry.name, relativePath: entry.relativePath, kind: .audio,

@@ -102,6 +102,41 @@ final class FolderPlaybackTests: XCTestCase {
         XCTAssertTrue(fixture.media.resolvedPaths.isEmpty)
     }
 
+    func testOutputRecoveryReopensSelectedFolderEntryAndKeepsItsLeaseUntilStop() async throws {
+        let fixture = try FolderFixture()
+        defer { fixture.cleanup() }
+        let target = fixture.audioEntries[1]
+        let failure = PlaybackOutputError(stage: .startEngine, isRecoverableGraphFailure: true)
+        fixture.audio.startErrors = [failure, failure]
+
+        let firstRelease = expectation(description: "Failed request releases its lease")
+        fixture.folders.onRelease = { _ in firstRelease.fulfill() }
+        await fixture.model.playFolder(source: fixture.source, entries: fixture.entries, selectedID: target.id)
+        await fulfillment(of: [firstRelease], timeout: eventTimeout)
+        fixture.folders.onRelease = nil
+        XCTAssertEqual(fixture.model.selectedTrackID, target.id)
+
+        await fixture.model.performPlaybackCommand(.play)
+
+        XCTAssertEqual(fixture.audio.graphGeneration, 1)
+        XCTAssertEqual(fixture.folders.preparedIDs, [target.id, target.id])
+        XCTAssertEqual(fixture.folders.releasedLeases.map(\.entryID), [target.id])
+        XCTAssertEqual(fixture.audio.currentURL, FolderAccessDouble.localURL(for: target.id))
+        XCTAssertTrue(fixture.audio.state.isPlaying)
+        XCTAssertNil(fixture.model.importError)
+        XCTAssertTrue(fixture.media.resolvedPaths.isEmpty)
+
+        let finalRelease = expectation(description: "Rebuilt reader stopped before releasing lease")
+        fixture.folders.onRelease = { _ in
+            XCTAssertNil(fixture.audio.currentURL)
+            finalRelease.fulfill()
+        }
+        fixture.model.shutdown()
+        await fulfillment(of: [finalRelease], timeout: eventTimeout)
+        XCTAssertEqual(fixture.folders.releasedLeases.map(\.entryID), [target.id, target.id])
+        fixture.folders.onRelease = nil
+    }
+
     func testPauseRejectsLatePreparedFileAndReleasesItsLease() async throws {
         let fixture = try FolderFixture()
         defer { fixture.cleanup() }
@@ -366,8 +401,12 @@ private final class FolderAudioDouble: AudioPlaying {
     var onLoad: ((URL) -> Void)?
     var loadedURLs: [URL] = []
     var currentURL: URL?
+    var graphGeneration: UInt = 0
+    var startErrors: [PlaybackOutputError] = []
+    func rebuildAudioGraph() { graphGeneration += 1 }
 
     func loadAndPlay(url: URL) async throws {
+        if !startErrors.isEmpty { throw startErrors.removeFirst() }
         loadedURLs.append(url)
         currentURL = url
         state.duration = 10

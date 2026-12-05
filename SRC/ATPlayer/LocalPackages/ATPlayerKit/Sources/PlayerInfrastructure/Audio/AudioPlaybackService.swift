@@ -10,39 +10,58 @@ import PlaybackDomain
 // created by the MainActor service would still run on the UI executor.
 private nonisolated enum PlaybackAudioSession {
     private static let queue = DispatchQueue(label: "torlopov.atplayer.audio-session", qos: .userInitiated)
-    private static let logger = Logger(subsystem: "torlopov.atplayer", category: "AudioPlayback")
-
     static func activate() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 dispatchPrecondition(condition: .onQueue(queue))
                 let session = AVAudioSession.sharedInstance()
-                var stage = "configureSession"
+                var stage = PlaybackOutputError.Stage.configureSession
                 do {
                     // Playback includes AirPlay/A2DP. Avoid reconfiguring an
                     // already active session when these settings match.
                     if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
                         try session.setCategory(.playback, mode: .default, options: [])
                     }
-                    stage = "activateSession"
+                    stage = .activateSession
                     try session.setActive(true)
                     continuation.resume()
                 } catch {
                     let systemError = error as NSError
-                    logger.error("Audio startup failed: stage=\(stage, privacy: .public), domain=\(systemError.domain, privacy: .public), code=\(systemError.code, privacy: .public)")
-                    continuation.resume(throwing: PlaybackError.audioUnavailable)
+                    continuation.resume(throwing: PlaybackOutputError(
+                        stage: stage, systemDomain: systemError.domain, systemCode: systemError.code
+                    ))
                 }
             }
         }
     }
 }
 
-@MainActor
-public final class AudioPlaybackService: AudioPlaying {
-    private enum AudioStartupStage: String {
-        case startEngine
+/// Render time can restart at a lower epoch when iOS reconfigures the output.
+struct PlaybackRenderClock {
+    private(set) var frame: Int64
+    private(set) var lastChange: TimeInterval
+
+    init(frame: Int64, now: TimeInterval) {
+        self.frame = frame
+        self.lastChange = now
     }
 
+    @discardableResult
+    mutating func record(_ sample: Int64, now: TimeInterval) -> Bool {
+        guard sample != frame else { return false }
+        let advanced = sample != 0 && sample > frame
+        frame = sample
+        lastChange = now
+        return advanced
+    }
+
+    func isStalled(now: TimeInterval, timeout: TimeInterval) -> Bool {
+        now - lastChange >= timeout
+    }
+}
+
+@MainActor
+public final class AudioPlaybackService: AudioPlaying {
     private static let logger = Logger(subsystem: "torlopov.atplayer", category: "AudioPlayback")
     private static let renderClockStartupTimeout: TimeInterval = 2
 
@@ -51,7 +70,17 @@ public final class AudioPlaybackService: AudioPlaying {
     public var onTrackStarted: ((AudioPreparedTrack) -> Void)?
     public var onTrackReleased: ((AudioPreparedTrack) -> Void)?
     public var onTransportCancelled: (() -> Void)?
+    public var onExternalTransportCancellation: (() -> Void)?
     public var supportsPreparedTransitions: Bool { true }
+    public private(set) var graphGeneration: UInt = 0
+
+    public var canScheduleReplacement: Bool {
+        isPlaying && !isStarting && !isInterrupted && engine.isRunning && hasScheduledOutput
+    }
+
+    private var hasScheduledOutput: Bool {
+        playerNode.isPlaying || (coordinator.plan != nil && standbyNode.isPlaying)
+    }
 
     private var isPlaying: Bool {
         get { state.isPlaying }
@@ -114,7 +143,12 @@ public final class AudioPlaybackService: AudioPlaying {
     private let notificationCenter: NotificationCenter
     private var equalizer = AVAudioUnitEQ(numberOfBands: 10)
     private var currentFile: AVAudioFile?
+    // The feature retains the active security scope or folder lease across graph rebuilds.
+    private var reopenURL: URL?
     private var playbackOffset: TimeInterval = 0
+    private var monitoredClock: PlaybackRenderClock?
+    private var isReconcilingOutput = false
+    private var completedDuringStart = false
     private var progressTimer: Timer?
     private let progressUpdateInterval: TimeInterval
     private var scheduleGeneration: UInt = 0
@@ -146,10 +180,7 @@ public final class AudioPlaybackService: AudioPlaying {
         await ensureRadioGraph()
         try Task.checkCancellation()
         guard revision == preparationRevision else { throw CancellationError() }
-        let file = try AVAudioFile(forReading: url)
-        let format = file.processingFormat
-        guard file.length > 0, format.sampleRate.isFinite, format.sampleRate > 0,
-              format.channelCount > 0 else { throw PlaybackError.invalidAudioFile }
+        let file = try openFile(url)
         cancelReplacement()
         let handle = AudioPreparedTrack(requestID: requestID)
         prepared = PreparedFile(handle: handle, file: file, playbackID: UUID())
@@ -160,7 +191,13 @@ public final class AudioPlaybackService: AudioPlaying {
         guard let pending = prepared, pending.handle == handle, coordinator.plan == nil else {
             throw AudioPreparationError.staleHandle
         }
-        guard engine.isRunning, !isInterrupted else { throw PlaybackError.audioUnavailable }
+        guard !isInterrupted else { throw PlaybackError.audioUnavailable }
+        // A speculative decode may finish after A's natural EOF while the engine is still rendering.
+        let followsEOF = atEnd && duration > 0 && currentTime >= duration && engine.isRunning
+        guard canScheduleReplacement || followsEOF else {
+            traceOutput("replacementOutputNotReady")
+            throw AudioPreparationError.outputNotReady
+        }
         updateProgressValue()
         let rate = engineSampleRate
         // The source decoder is prepared before selecting a boundary. Two output
@@ -184,6 +221,7 @@ public final class AudioPlaybackService: AudioPlaying {
         standbyGate?.setSourceGate(closeSampleTime: nil)
         radioUnit?.setTransport(active: true)
         standbyNode.play(at: AVAudioTime(sampleTime: plan.startFrame, atRate: rate))
+        PlaybackTrace.event("audio replacementScheduled request=\(handle.requestID) playback=\(pending.playbackID) graph=\(graphGeneration) boundary=\(plan.startFrame) atEnd=\(atEnd)")
         isPlaying = true
         isStarting = false
         startProgressUpdates()
@@ -232,7 +270,8 @@ public final class AudioPlaybackService: AudioPlaying {
 
     private func observeReplacement() {
         guard isPlaying else { return }
-        if let plan = coordinator.plan, audibleSampleTime >= plan.startFrame {
+        if let plan = coordinator.plan, engine.isRunning, standbyNode.isPlaying,
+           audibleSampleTime >= plan.startFrame {
             commitReplacement(plan)
         }
         state.radioPhase = radioUnit?.radioPhase ?? .bypassed
@@ -264,6 +303,7 @@ public final class AudioPlaybackService: AudioPlaying {
         state.advancesTrackTime = true
         radioUnit?.resetReception(remainingDuration: max(0, duration - currentTime))
         state.radioPhase = radioSettings.isEffectActive ? .receiving : .bypassed
+        PlaybackTrace.event("audio replacementCommitted request=\(pending.handle.requestID) playback=\(pending.playbackID) graph=\(graphGeneration) frame=\(audibleSampleTime)")
         if let released { onTrackReleased?(released) }
         onTrackStarted?(pending.handle)
     }
@@ -280,7 +320,7 @@ public final class AudioPlaybackService: AudioPlaying {
                 guard isLast else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.scheduleGeneration == generation,
-                          self.isPlaying, self.engine.isRunning, !self.isInterrupted else { return }
+                          self.isPlaying || self.isStarting, self.engine.isRunning, !self.isInterrupted else { return }
                     if let plan = self.coordinator.plan, plan.playbackID == playbackID {
                         // Very short B may finish before the presentation poll.
                         self.commitReplacement(plan)
@@ -288,7 +328,12 @@ public final class AudioPlaybackService: AudioPlaying {
                     guard self.activePlaybackID == playbackID else { return }
                     // The coordinator, not A's EOF, owns a scheduled replacement.
                     guard self.coordinator.plan == nil else { return }
-                    self.finishPlayback()
+                    // A tiny file can reach EOF while its caller still awaits startup confirmation.
+                    if self.pendingStart != nil {
+                        self.completedDuringStart = true
+                    } else {
+                        self.finishPlayback()
+                    }
                 }
             }
             frame += AVAudioFramePosition(count)
@@ -375,19 +420,34 @@ public final class AudioPlaybackService: AudioPlaying {
         engine.stop()
     }
 
-    public func loadAndPlay(url: URL) async throws {
-        stop()
-        try Task.checkCancellation()
-        isInterrupted = false
-        playbackError = nil
-        await ensureRadioGraph()
-        try Task.checkCancellation()
-        let file = try AVAudioFile(forReading: url)
-        let sampleRate = file.processingFormat.sampleRate
-        guard file.length > 0, sampleRate.isFinite, sampleRate > 0,
-              file.processingFormat.channelCount > 0 else {
-            throw PlaybackError.invalidAudioFile
+    private func openFile(_ url: URL) throws -> AVAudioFile {
+        do {
+            let file = try AVAudioFile(forReading: url)
+            let format = file.processingFormat
+            guard file.length > 0, format.sampleRate.isFinite, format.sampleRate > 0,
+                  format.channelCount > 0 else { throw PlaybackError.invalidAudioFile }
+            return file
+        } catch {
+            let failure = error as NSError
+            PlaybackTrace.event("audio stage=openFile result=failed domain=\(failure.domain) code=\(failure.code)")
+            throw error
         }
+    }
+
+    public func loadAndPlay(url: URL) async throws {
+        try await loadAndPlay(url: url, userInitiated: true)
+    }
+
+    public func loadAndPlay(url: URL, userInitiated: Bool) async throws {
+        try Task.checkCancellation()
+        // An explicit selection may arrive after an interruption with no .ended notification.
+        // Session activation still arbitrates a real phone call. Automatic requests stay paused.
+        if userInitiated { isInterrupted = false }
+        guard !isInterrupted else { throw PlaybackError.audioUnavailable }
+        stop()
+        playbackError = nil
+        let file = try openFile(url)
+        let sampleRate = file.processingFormat.sampleRate
         currentFile = file
         activePlaybackID = UUID()
         duration = TimeInterval(file.length) / sampleRate
@@ -410,7 +470,16 @@ public final class AudioPlaybackService: AudioPlaying {
     @discardableResult
     public func play() -> Task<Void, Error>? {
         reconcilePlaybackState()
-        guard currentFile != nil, !isPlaying, !isStarting else { return nil }
+        guard !isPlaying, !isStarting else { return nil }
+        if let reopenURL {
+            do {
+                currentFile = try openFile(reopenURL)
+                self.reopenURL = nil
+            } catch {
+                return Task { throw error }
+            }
+        }
+        guard currentFile != nil else { return nil }
         // An interruption-ended notification is not guaranteed. A user request must
         // be able to reactivate the session; active interruptions still fail activation.
         isInterrupted = false
@@ -424,6 +493,8 @@ public final class AudioPlaybackService: AudioPlaying {
         // even when the player is already paused by the audio session.
         resumeAfterInterruption = false
         pause()
+        if engine.isRunning { engine.pause() }
+        traceOutput("userPaused")
     }
 
     public func pause() {
@@ -440,14 +511,26 @@ public final class AudioPlaybackService: AudioPlaying {
         observeReplacement()
         // A system stop can precede its notification. Never let a stale UI flag
         // reject an explicit Play or make Toggle pause an already stopped output.
-        let replacementOwnsOutput = coordinator.plan != nil
-        guard isPlaying, !isStarting, !isRebuildingGraph,
-              !engine.isRunning || (!playerNode.isPlaying && !replacementOwnsOutput) else { return }
-        Self.logger.notice("Reconciling playback after the audio output stopped")
+        guard isPlaying, !isStarting, !isRebuildingGraph, !isReconcilingOutput else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let frame = renderedSampleTime
+        if monitoredClock == nil { monitoredClock = PlaybackRenderClock(frame: frame, now: now) }
+        monitoredClock?.record(frame, now: now)
+        let stalled = monitoredClock?.isStalled(now: now, timeout: Self.renderClockStartupTimeout) == true
+        guard !engine.isRunning || !hasScheduledOutput || stalled else { return }
+        isReconcilingOutput = true
+        defer { isReconcilingOutput = false }
+        traceOutput(stalled ? "renderClockStalled" : "outputStopped")
         pause()
         // The timer may see a hardware stop before the corresponding notification.
         // Retain intent so that notification can still recover active playback.
         resumeAfterOutputStop = true
+    }
+
+    private func traceOutput(_ event: String) {
+        let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let boundary = coordinator.plan?.startFrame
+        PlaybackTrace.event("audio \(event) playback=\(activePlaybackID) graph=\(graphGeneration) schedule=\(scheduleGeneration) route=\(route) engine=\(engine.isRunning) primary=\(playerNode.isPlaying) standby=\(standbyNode.isPlaying) boundary=\(boundary.map(String.init) ?? "-") render=\(renderedSampleTime) elapsed=\(currentTime)")
     }
 
     /// Unloads the file, including its duration. Pause preserves a resumable file.
@@ -457,6 +540,7 @@ public final class AudioPlaybackService: AudioPlaying {
         cancelPlayback()
         if let handle = activeHandle { activeHandle = nil; onTrackReleased?(handle) }
         currentFile = nil
+        reopenURL = nil
         playbackOffset = 0
         currentTime = 0
         duration = 0
@@ -467,7 +551,7 @@ public final class AudioPlaybackService: AudioPlaying {
     public func seek(to time: TimeInterval) {
         observeReplacement()
         onTransportCancelled?()
-        guard currentFile != nil, time.isFinite else { return }
+        guard currentFile != nil || reopenURL != nil, time.isFinite else { return }
         let target = max(0, min(duration, time))
         let wasPlaying = isPlaying || isStarting
         cancelPlayback()
@@ -477,7 +561,7 @@ public final class AudioPlaybackService: AudioPlaying {
         if target >= duration {
             finishPlayback()
         } else {
-            scheduleAndPlay(from: target)
+            reportUnobservedStart(scheduleAndPlay(from: target))
         }
     }
 
@@ -486,9 +570,11 @@ public final class AudioPlaybackService: AudioPlaying {
         scheduleGeneration &+= 1
         pendingStart?.cancel()
         pendingStart = nil
+        completedDuringStart = false
+        monitoredClock = nil
         isStarting = false
-        isPlaying = false
         state.advancesTrackTime = false
+        isPlaying = false
         radioUnit?.setTransport(active: false)
         state.radioPhase = .bypassed
         preparationRevision &+= 1
@@ -511,6 +597,7 @@ public final class AudioPlaybackService: AudioPlaying {
         let generation = scheduleGeneration
         activePlaybackID = UUID()
         isStarting = true
+        traceOutput("startRequested")
         // A headphone command can wake a paused app only briefly. Keep execution
         // through asynchronous session activation and the engine's actual start.
         let backgroundTask = PlaybackBackgroundTask(name: "Start audio playback")
@@ -523,31 +610,42 @@ public final class AudioPlaybackService: AudioPlaying {
                 await self.ensureRadioGraph()
                 try Task.checkCancellation()
                 try await PlaybackAudioSession.activate()
+                self.traceOutput("sessionActivated")
                 try Task.checkCancellation()
                 guard self.scheduleGeneration == generation, self.currentFile === file,
                       !self.isInterrupted else { throw CancellationError() }
-                let previousClock = self.renderedSampleTime
-                let startedEngine = !self.engine.isRunning
-                if startedEngine {
+                if !self.engine.isRunning {
                     self.engine.prepare()
                     try self.startEngineWithRadioFallback()
                 }
-                try await self.waitForRenderClock(generation: generation,
-                                                  previousSampleTime: startedEngine ? previousClock : nil)
+                let baseline = self.renderedSampleTime
+                try await self.waitForRenderClock(generation: generation, after: baseline)
+                self.traceOutput("renderClockAdvanced")
                 try Task.checkCancellation()
                 guard self.scheduleGeneration == generation, self.currentFile === file else {
                     throw CancellationError()
                 }
                 self.radioUnit?.apply(effectIntensity: self.radioSettings.effectIntensity,
                                       backgroundIntensity: self.radioSettings.backgroundIntensity)
+                self.scheduleFile(file, from: offset, generation: generation)
+                let sourceFrame = try await self.waitForSourceProgress(generation: generation)
                 self.isStarting = false
                 self.pendingStart = nil
-                self.scheduleFile(file, from: offset, generation: generation)
+                self.state.advancesTrackTime = true
+                self.isPlaying = true
+                self.startProgressUpdates()
+                self.traceOutput("sourceAdvanced sourceFrame=\(sourceFrame.map(String.init) ?? "EOF")")
             } catch {
                 guard self.scheduleGeneration == generation else { throw CancellationError() }
                 self.isStarting = false
                 self.pendingStart = nil
-                if !(error is CancellationError) { self.playbackError = error.localizedDescription }
+                self.playerNode.stop()
+                self.radioUnit?.setTransport(active: false)
+                self.activeStartFrame = nil
+                self.state.radioPhase = .bypassed
+                if let failure = error as? PlaybackOutputError {
+                    PlaybackTrace.event("audio startupFailed playback=\(self.activePlaybackID) graph=\(self.graphGeneration) stage=\(failure.stage.rawValue) domain=\(failure.systemDomain ?? "-") code=\(failure.systemCode.map(String.init) ?? "-") recoverable=\(failure.isRecoverableGraphFailure)")
+                }
                 throw error
             }
         }
@@ -561,7 +659,7 @@ public final class AudioPlaybackService: AudioPlaying {
         playbackOffset = TimeInterval(startFrame) / sampleRate
         currentTime = playbackOffset
         guard startFrame < file.length else {
-            finishPlayback()
+            completedDuringStart = true
             return
         }
 
@@ -575,11 +673,8 @@ public final class AudioPlaybackService: AudioPlaying {
         let start = renderedSampleTime + Int64((max(0.005, AVAudioSession.sharedInstance().ioBufferDuration * 2) * engineSampleRate).rounded(.up))
         activeStartFrame = start
         playerNode.play(at: AVAudioTime(sampleTime: start, atRate: engineSampleRate))
-        state.advancesTrackTime = true
         state.radioPhase = radioSettings.isEffectActive && !state.radioTemporarilyUnavailable ? .receiving : .bypassed
         resumeAfterOutputStop = false
-        isPlaying = true
-        startProgressUpdates()
     }
 
     private func finishPlayback() {
@@ -589,18 +684,53 @@ public final class AudioPlaybackService: AudioPlaying {
         onTrackFinished?()
     }
 
-    private func waitForRenderClock(generation: UInt, previousSampleTime: Int64?) async throws {
+    private func waitForRenderClock(generation: UInt, after frame: Int64) async throws {
+        var clock = PlaybackRenderClock(frame: frame, now: ProcessInfo.processInfo.systemUptime)
+        try await waitForProgress(generation: generation) {
+            clock.record(renderedSampleTime, now: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    private func waitForSourceProgress(generation: UInt) async throws -> Int64? {
+        var firstFrame: Int64?
+        try await waitForProgress(generation: generation) {
+            if completedDuringStart { return true }
+            // lastRenderTime may exist before AVFoundation has assigned it a valid timestamp.
+            guard let nodeTime = playerNode.lastRenderTime,
+                  nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid,
+                  let sourceTime = playerNode.playerTime(forNodeTime: nodeTime),
+                  sourceTime.isSampleTimeValid, sourceTime.sampleTime > 0 else { return false }
+            firstFrame = sourceTime.sampleTime
+            return true
+        }
+        return firstFrame
+    }
+
+    private func waitForProgress(generation: UInt, ready: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + Self.renderClockStartupTimeout
         while true {
             try Task.checkCancellation()
             guard scheduleGeneration == generation else { throw CancellationError() }
-            guard engine.isRunning else { throw PlaybackError.audioUnavailable }
-            let sampleTime = renderedSampleTime
-            if sampleTime != 0, previousSampleTime.map({ sampleTime != $0 }) ?? true { return }
-            guard ProcessInfo.processInfo.systemUptime < deadline else { throw PlaybackError.audioUnavailable }
-            // Only startup readiness is polled, off the render thread. Once the
-            // first callback establishes the HAL epoch, all sound uses sample times.
-            try await Task.sleep(nanoseconds: 1_000_000)
+            guard engine.isRunning else { throw graphFailure(.waitForRenderClock) }
+            if ready() { return }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw graphFailure(.waitForRenderClock)
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+
+    private func reportUnobservedStart(_ start: Task<Void, Error>?) {
+        guard let start else { return }
+        let generation = scheduleGeneration
+        Task { [weak self] in
+            do {
+                try await start.value
+            } catch {
+                guard let self, self.scheduleGeneration == generation,
+                      !(error is CancellationError) else { return }
+                self.playbackError = error.localizedDescription
+            }
         }
     }
 
@@ -608,9 +738,9 @@ public final class AudioPlaybackService: AudioPlaying {
         do {
             try engine.start()
         } catch {
-            guard radioNode != nil else {
-                throw PlaybackError.audioUnavailable
-            }
+            let failure = graphFailure(.startEngine, error: error as NSError)
+            guard radioNode != nil, failure.isRecoverableGraphFailure else { throw failure }
+            PlaybackTrace.event("audio retryDryGraph graph=\(graphGeneration) domain=\(failure.systemDomain ?? "-") code=\(failure.systemCode.map(String.init) ?? "-")")
             isRebuildingGraph = true
             defer { isRebuildingGraph = false }
             engine.stop()
@@ -628,18 +758,34 @@ public final class AudioPlaybackService: AudioPlaying {
             engine.connect(equalizer, to: engine.mainMixerNode, format: nil)
             state.radioTemporarilyUnavailable = true
             engine.prepare()
-            try audioStartupStep(.startEngine) { try engine.start() }
+            do {
+                try engine.start()
+            } catch {
+                throw graphFailure(.startEngine, error: error as NSError)
+            }
         }
     }
 
-    private func audioStartupStep(_ stage: AudioStartupStage, operation: () throws -> Void) throws {
-        do {
-            try operation()
-        } catch {
-            let systemError = error as NSError
-            Self.logger.error("Audio startup failed: stage=\(stage.rawValue, privacy: .public), domain=\(systemError.domain, privacy: .public), code=\(systemError.code, privacy: .public)")
-            throw PlaybackError.audioUnavailable
+    private func graphFailure(_ stage: PlaybackOutputError.Stage, error: NSError? = nil) -> PlaybackOutputError {
+        let session = AVAudioSession.sharedInstance()
+        var available = !isInterrupted && !session.currentRoute.outputs.isEmpty
+        // Engine.start may wrap an audio-session error, e.g. telephony still owns playback.
+        var underlying = error
+        for _ in 0..<4 {
+            guard let cause = underlying else { break }
+            if cause.domain == NSOSStatusErrorDomain,
+               let code = AVAudioSession.ErrorCode(rawValue: cause.code) {
+                switch code {
+                case .insufficientPriority, .cannotInterruptOthers, .cannotStartPlaying,
+                     .resourceNotAvailable, .isBusy, .siriIsRecording, .sessionNotActive:
+                    available = false
+                default: break
+                }
+            }
+            underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError
         }
+        return PlaybackOutputError(stage: stage, systemDomain: error?.domain, systemCode: error?.code,
+                                   isRecoverableGraphFailure: available)
     }
 
     private func configureEngine() {
@@ -691,27 +837,33 @@ public final class AudioPlaybackService: AudioPlaying {
             // it before returning, while the app still has execution time.
             MainActor.assumeIsolated {
                 guard let self, let type, let interruption = AVAudioSession.InterruptionType(rawValue: type) else { return }
+                self.traceOutput("interruption type=\(type) options=\(options)")
                 if interruption == .began {
                     if !self.isInterrupted {
                         self.resumeAfterInterruption = self.isPlaying || self.isStarting || self.resumeAfterOutputStop
                     }
                     self.isInterrupted = true
+                    self.onExternalTransportCancellation?()
                     self.pause()
                 } else {
                     guard self.isInterrupted else { return }
                     self.isInterrupted = false
                     let shouldResume = self.resumeAfterInterruption && AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
                     self.resumeAfterInterruption = false
-                    if shouldResume { self.play() }
+                    if shouldResume { self.reportUnobservedStart(self.play()) }
                 }
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] notification in
             let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
             MainActor.assumeIsolated {
+                guard let self else { return }
+                self.traceOutput("routeChanged reason=\(reason.map(String.init) ?? "-")")
                 guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
-                self?.resumeAfterInterruption = false
-                self?.pause()
+                self.resumeAfterInterruption = false
+                self.onExternalTransportCancellation?()
+                self.pause()
+                if self.engine.isRunning { self.engine.pause() }
             }
         })
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] notification in
@@ -719,32 +871,50 @@ public final class AudioPlaybackService: AudioPlaying {
             MainActor.assumeIsolated {
                 guard let self, !self.isRebuildingGraph, changedEngine === self.engine, self.isPlaying || self.resumeAfterOutputStop,
                       !self.isInterrupted, !self.engine.isRunning else { return }
+                self.traceOutput("configurationChanged")
                 self.pause()
-                self.play()
+                self.reportUnobservedStart(self.play())
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.pause()
-                self.engine.stop()
-                self.engine.mainMixerNode.removeTap(onBus: 0)
-                self.engine = AVAudioEngine()
-                self.playerNode = AVAudioPlayerNode()
-                self.standbyNode = AVAudioPlayerNode()
-                self.musicMixer = AVAudioMixerNode()
-                self.radioGraphTask?.cancel()
-                self.radioGraphTask = nil
-                self.radioNode = nil
-                self.activeGateNode = nil
-                self.standbyGateNode = nil
-                self.equalizer = AVAudioUnitEQ(numberOfBands: self.bands.count)
-                self.configureEngine()
+                self.onExternalTransportCancellation?()
+                self.rebuildAudioGraph()
                 self.isInterrupted = false
-                self.resumeAfterInterruption = false
                 self.playbackError = L10n.text("Аудиосистема была перезапущена. Нажмите воспроизведение, чтобы продолжить.")
             }
         })
+    }
+
+    public func rebuildAudioGraph() {
+        isRebuildingGraph = true
+        defer { isRebuildingGraph = false }
+        graphGeneration &+= 1
+        traceOutput("rebuild")
+        observeReplacement()
+        onTransportCancelled?()
+        if isPlaying { updateProgressValue() }
+        playbackOffset = currentTime
+        cancelPlayback()
+        resumeAfterInterruption = false
+        resumeAfterOutputStop = false
+        reopenURL = currentFile?.url ?? reopenURL
+        currentFile = nil
+        radioGraphTask?.cancel()
+        radioGraphTask = nil
+        engine.stop()
+        engine.mainMixerNode.removeTap(onBus: 0)
+        radioNode = nil
+        activeGateNode = nil
+        standbyGateNode = nil
+        engine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
+        standbyNode = AVAudioPlayerNode()
+        musicMixer = AVAudioMixerNode()
+        equalizer = AVAudioUnitEQ(numberOfBands: bands.count)
+        configureEngine()
+        state.radioTemporarilyUnavailable = false
     }
 
     private func restoreEQSettings() {
@@ -768,9 +938,16 @@ public final class AudioPlaybackService: AudioPlaying {
         progressTimer?.invalidate()
         let timer = Timer(timeInterval: progressUpdateInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.observeReplacement()
-                self?.reconcilePlaybackState()
-                self?.updateProgressValue()
+                guard let self else { return }
+                if self.completedDuringStart {
+                    self.completedDuringStart = false
+                    if self.coordinator.plan == nil {
+                        self.finishPlayback()
+                        return
+                    }
+                }
+                self.reconcilePlaybackState()
+                self.updateProgressValue()
             }
         }
         progressTimer = timer

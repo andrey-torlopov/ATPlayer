@@ -93,11 +93,17 @@ public final class PlaylistMediaAccess: MediaResourceAccess {
             !Task.isCancelled && isCurrent()
         }
         guard canContinue() else { return false }
-        guard !isDownloaded(url) else { return true }
+        if try isDownloadedAndReadable(url) {
+            if PlaybackTrace.requestID != nil { PlaybackTrace.event("playlist.readyWithoutDownload") }
+            return true
+        }
         do {
             try fileManager.startDownloadingUbiquitousItem(at: url)
+            if PlaybackTrace.requestID != nil { PlaybackTrace.event("playlist.downloadRequested") }
         } catch {
             guard canContinue() else { return false }
+            let failure = error as NSError
+            PlaybackTrace.event("playlist.downloadFailed stage=startDownload domain=\(failure.domain) code=\(failure.code)")
             throw MediaResourceError.cloudDownloadFailed(fileName: url.lastPathComponent)
         }
         for _ in 0..<Self.cloudDownloadAttempts {
@@ -108,9 +114,20 @@ public final class PlaylistMediaAccess: MediaResourceAccess {
                 return false
             }
             guard canContinue() else { return false }
-            if isDownloaded(url) { return true }
+            if try isDownloadedAndReadable(url) {
+                if PlaybackTrace.requestID != nil { PlaybackTrace.event("playlist.downloadReady") }
+                return true
+            }
         }
         guard canContinue() else { return false }
+        // A provider can accept the initial request and report its failure asynchronously.
+        var resource = url
+        resource.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingErrorKey)
+        if let failure = try? resource.resourceValues(forKeys: [.ubiquitousItemDownloadingErrorKey]).ubiquitousItemDownloadingError {
+            PlaybackTrace.event("playlist.downloadFailed stage=awaitDownload domain=\(failure.domain) code=\(failure.code)")
+            throw MediaResourceError.cloudDownloadFailed(fileName: url.lastPathComponent)
+        }
+        PlaybackTrace.event("playlist.downloadTimedOut stage=awaitDownload")
         throw MediaResourceError.cloudDownloadTimedOut(fileName: url.lastPathComponent)
     }
 
@@ -175,16 +192,19 @@ public final class PlaylistMediaAccess: MediaResourceAccess {
         return result.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
-    private func isDownloaded(_ url: URL) -> Bool {
-        do {
-            var resourceURL = url
-            resourceURL.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingStatusKey)
-            let values = try resourceURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
-            let status = values.ubiquitousItemDownloadingStatus
-            return status == .current || status == .downloaded
-                || (status == nil && fileManager.isReadableFile(atPath: url.path))
-        } catch {
-            return fileManager.isReadableFile(atPath: url.path)
+    private func isDownloadedAndReadable(_ url: URL) throws -> Bool {
+        var resource = url
+        resource.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingStatusKey)
+        let values = try resource.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+        if let status = values.ubiquitousItemDownloadingStatus {
+            guard status == .downloaded || status == .current else { return false }
+        } else if values.isUbiquitousItem == true && !fileManager.isReadableFile(atPath: url.path) {
+            return false
         }
+        // Check the actual grant while the previous track still owns its reader.
+        // Foundation supplies the original Cocoa error for a missing or inaccessible file.
+        let reader = try FileHandle(forReadingFrom: url)
+        try reader.close()
+        return true
     }
 }

@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import XCTest
+import PlaybackDomain
 @testable import PlayerInfrastructure
 
 @MainActor
@@ -23,6 +24,20 @@ final class AudioInterruptionTests: XCTestCase {
         XCTAssertTrue(fixture.engine.isRunning)
         XCTAssertTrue(fixture.node.isPlaying)
         XCTAssertEqual(fixture.audio.state.currentTime, 3, accuracy: 0.1)
+    }
+
+    func testExplicitSelectionCanReactivateAfterMissingEndWhileAutomaticSelectionStaysPaused() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        fixture.interrupt(.began)
+        do {
+            try await fixture.audio.loadAndPlay(url: fixture.url, userInitiated: false)
+            XCTFail("An automatic request must respect the interruption.")
+        } catch PlaybackError.audioUnavailable {}
+        XCTAssertFalse(fixture.audio.state.isPlaying)
+        try await fixture.audio.loadAndPlay(url: fixture.url, userInitiated: true)
+        XCTAssertTrue(fixture.audio.state.isPlaying)
     }
 
     func testRealInterruptionCancelsPendingResumeImmediately() async throws {
@@ -179,6 +194,85 @@ final class AudioInterruptionTests: XCTestCase {
         XCTAssertEqual(finishCount, 1)
         XCTAssertFalse(fixture.audio.state.isPlaying)
         XCTAssertEqual(fixture.audio.state.currentTime, fixture.audio.state.duration, accuracy: 0.01)
+    }
+
+    func testUserPauseStopsEngineAndExplicitPlayRestartsRetainedFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        fixture.audio.pauseByUser()
+
+        XCTAssertFalse(fixture.engine.isRunning)
+        XCTAssertFalse(fixture.audio.canScheduleReplacement)
+        XCTAssertFalse(fixture.audio.state.advancesTrackTime)
+        fixture.audio.seek(to: 4)
+        let start = try XCTUnwrap(fixture.audio.play())
+        try await start.value
+        XCTAssertTrue(fixture.audio.canScheduleReplacement)
+        XCTAssertTrue(fixture.engine.isRunning)
+        XCTAssertEqual(fixture.audio.state.currentTime, 4, accuracy: 0.1)
+    }
+
+    func testLostOutputAfterPreparationRequestsOrdinaryStartForThatFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        let prepared = try await fixture.audio.prepareTrack(url: fixture.url, requestID: UUID())
+        fixture.engine.stop()
+
+        XCTAssertThrowsError(try fixture.audio.scheduleReplacement(prepared, atEnd: false)) { error in
+            guard case AudioPreparationError.outputNotReady = error else {
+                return XCTFail("An unavailable replacement output should request an ordinary start.")
+            }
+        }
+        fixture.audio.cancelPreparedTrack(prepared)
+        try await fixture.audio.loadAndPlay(url: fixture.url)
+        XCTAssertTrue(fixture.audio.state.isPlaying)
+
+        fixture.interrupt(.began)
+        let interrupted = try await fixture.audio.prepareTrack(url: fixture.url, requestID: UUID())
+        XCTAssertThrowsError(try fixture.audio.scheduleReplacement(interrupted, atEnd: false)) { error in
+            guard case PlaybackError.audioUnavailable = error else {
+                return XCTFail("An interruption must not request a fallback start.")
+            }
+        }
+    }
+
+    func testGraphRebuildRetainsPausedPositionAndInvalidatesOldConfigurationNotifications() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        fixture.audio.pauseByUser()
+        fixture.audio.seek(to: 3)
+        var externalEvents = 0
+        fixture.audio.onExternalTransportCancellation = { externalEvents += 1 }
+        let previousGraph = fixture.audio.graphGeneration
+        fixture.audio.rebuildAudioGraph()
+        XCTAssertGreaterThan(fixture.audio.graphGeneration, previousGraph)
+        XCTAssertEqual(externalEvents, 0)
+        fixture.center.post(name: .AVAudioEngineConfigurationChange, object: fixture.engine)
+        XCTAssertFalse(fixture.audio.state.isPlaying)
+        XCTAssertEqual(fixture.audio.state.currentTime, 3, accuracy: 0.01)
+
+        let start = try XCTUnwrap(fixture.audio.play())
+        try await start.value
+        XCTAssertTrue(fixture.audio.state.isPlaying)
+        XCTAssertEqual(fixture.audio.state.currentTime, 3, accuracy: 0.1)
+        fixture.center.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        XCTAssertEqual(externalEvents, 1)
+        XCTAssertFalse(fixture.audio.state.isPlaying)
+        XCTAssertFalse(fixture.audio.state.isStarting)
+        XCTAssertEqual(fixture.audio.state.duration, 10, accuracy: 0.01)
+    }
+
+    func testFrozenNonzeroRenderClockTimesOutAndRestartedEpochRequiresFreshFrames() {
+        var clock = PlaybackRenderClock(frame: 100, now: 10)
+        XCTAssertFalse(clock.record(100, now: 11))
+        XCTAssertFalse(clock.isStalled(now: 11, timeout: 2))
+        XCTAssertTrue(clock.isStalled(now: 12, timeout: 2))
+        XCTAssertFalse(clock.record(0, now: 13))
+        XCTAssertTrue(clock.record(10, now: 14))
+        XCTAssertFalse(clock.isStalled(now: 15, timeout: 2))
     }
 
     @MainActor

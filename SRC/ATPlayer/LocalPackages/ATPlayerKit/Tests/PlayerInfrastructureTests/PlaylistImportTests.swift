@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import FolderDomain
 import LibraryDomain
 import PlaybackDomain
 import SwiftData
@@ -11,6 +12,18 @@ import XCTest
 @MainActor
 final class PlaylistImportTests: XCTestCase {
     private let importTimeout: TimeInterval = 10
+
+    func testMissingLocalFileReportsOriginalReadError() async {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        do {
+            _ = try await PlaylistMediaAccess().ensureDownloaded(missing) { true }
+            XCTFail("A missing local file cannot be ready for playback.")
+        } catch {
+            let failure = error as NSError
+            XCTAssertEqual(failure.domain, NSCocoaErrorDomain)
+            XCTAssertTrue([NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code))
+        }
+    }
 
     func testDirectSelectionRejectsEmptyCorruptAndUnsupportedFilesAndContinuesImport() async throws {
         let fixture = try ImportFixture()
@@ -111,6 +124,49 @@ final class PlaylistImportTests: XCTestCase {
         try assertBookmarkResolves(track, to: url)
     }
 
+    func testRealPlayerCanSwitchBetweenPausedPlaylistAndFolderAndResume() async throws {
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folders = FolderAccessService(cacheDirectory: cache)
+        let audio = AudioPlaybackService()
+        let fixture = try ImportFixture(audio: audio, folderAccess: folders)
+        defer {
+            fixture.cleanup()
+            try? FileManager.default.removeItem(at: cache)
+        }
+        let playlistURL = try fixture.writeWAV(named: "first.wav", frames: 80_000)
+        let secondFolder = fixture.root.appendingPathComponent("Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: false)
+        _ = try fixture.writeWAV(named: "Album/second.wav", frames: 80_000)
+        let source = try await folders.makeSource(at: secondFolder)
+        let listing = try await folders.list(source: source, relativePath: "")
+        let entry = try XCTUnwrap(listing.entries.first)
+        await importFiles([playlistURL], into: fixture.model)
+        let first = try XCTUnwrap(fixture.model.allTracks.first)
+
+        await fixture.model.play(track: first)
+        XCTAssertTrue(audio.state.isPlaying)
+        await fixture.model.performPlaybackCommand(.pause)
+        XCTAssertFalse(audio.canScheduleReplacement)
+
+        await fixture.model.playFolder(source: source, entries: listing.entries, selectedID: entry.id)
+        XCTAssertEqual(fixture.model.selectedTrackID, entry.id)
+        XCTAssertTrue(audio.state.isPlaying)
+        XCTAssertNil(fixture.model.importError)
+        await fixture.model.performPlaybackCommand(.pause)
+        fixture.model.seek(to: 2)
+        await fixture.model.performPlaybackCommand(.play)
+        XCTAssertEqual(fixture.model.selectedTrackID, entry.id)
+        XCTAssertTrue(audio.state.isPlaying)
+        XCTAssertGreaterThanOrEqual(audio.state.currentTime, 2)
+
+        await fixture.model.performPlaybackCommand(.pause)
+        await fixture.model.play(track: first)
+        XCTAssertEqual(fixture.model.selectedTrackID, first.id)
+        XCTAssertTrue(audio.state.isPlaying)
+        XCTAssertNil(fixture.model.importError)
+        XCTAssertFalse(first.isCorrupted)
+    }
+
     private func assertBookmarkResolves(_ track: PlaylistTrack, to original: URL) throws {
         let access = PlaylistMediaAccess()
         let resource = try access.resolve(bookmark: track.bookmark, filePath: track.filePath)
@@ -141,7 +197,7 @@ private final class ImportFixture {
     private let defaults: UserDefaults
     private let suiteName = "ATPlayer.PlaylistImportTests.\(UUID().uuidString)"
 
-    init() throws {
+    init(audio: (any AudioPlaying)? = nil, folderAccess: (any FolderAccessing)? = nil) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -149,8 +205,9 @@ private final class ImportFixture {
         container = try PlaylistStorageService.createContainer(inMemory: true)
         model = ATPlayerViewModel(
             storage: PlaylistStorageService(context: container.mainContext),
-            audio: ImportAudioDouble(), activity: ImportActivityDouble(),
-            nowPlaying: ImportNowPlayingDouble(), mediaAccess: PlaylistMediaAccess(), defaults: defaults
+            audio: audio ?? ImportAudioDouble(), activity: ImportActivityDouble(),
+            nowPlaying: ImportNowPlayingDouble(), mediaAccess: PlaylistMediaAccess(), defaults: defaults,
+            folderAccess: folderAccess
         )
     }
 
@@ -184,9 +241,9 @@ private final class ImportFixture {
         }
     }
 
-    func writeWAV(named name: String) throws -> URL {
+    func writeWAV(named name: String, frames: UInt32 = 800) throws -> URL {
         let url = root.appendingPathComponent(name)
-        try Self.wavData(frames: 800).write(to: url)
+        try Self.wavData(frames: frames).write(to: url)
         return url
     }
 

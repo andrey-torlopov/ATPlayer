@@ -165,16 +165,52 @@ final class PlaybackSessionTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         await fixture.model.play(track: fixture.first[1])
+        fixture.audio.supportsPreparedTransitions = true
         fixture.audio.state.currentTime = 4
+        let duration = fixture.audio.state.duration
+        XCTAssertTrue(fixture.audio.state.advancesTrackTime)
 
         // An interruption stops audio independently of a UI or remote command.
         // Deliver the pause before another actor turn or a foreground refresh.
         fixture.audio.state.isPlaying = false
 
         XCTAssertEqual(fixture.activity.snapshot?.isPlaying, false)
+        XCTAssertEqual(fixture.activity.snapshot?.advancesTrackTime, false)
         XCTAssertEqual(fixture.activity.snapshot?.currentTime, 4)
+        XCTAssertEqual(fixture.activity.snapshot?.duration, duration)
         XCTAssertEqual(fixture.activity.snapshot?.trackID, fixture.first[1].id)
         XCTAssertEqual(fixture.nowPlaying.snapshot, fixture.activity.snapshot)
+    }
+
+    func testPlayingWithStoppedTrackClockPublishesStaticProgress() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        await fixture.model.play(track: fixture.first[1])
+        fixture.audio.supportsPreparedTransitions = true
+        fixture.audio.state.currentTime = 4
+        fixture.audio.state.advancesTrackTime = false
+        fixture.model.refreshPlaybackPresentation()
+
+        XCTAssertEqual(fixture.activity.snapshot?.isPlaying, true)
+        XCTAssertEqual(fixture.activity.snapshot?.advancesTrackTime, false)
+        XCTAssertEqual(fixture.activity.snapshot?.currentTime, 4)
+        XCTAssertEqual(fixture.nowPlaying.snapshot, fixture.activity.snapshot)
+    }
+
+    @available(iOS 26, *)
+    func testDeliveredRemotePausePlayPauseAppliesInOrderWithoutWaitingForStartup() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        await fixture.model.play(track: fixture.first[0])
+        let deliver = try XCTUnwrap(fixture.nowPlaying.handleCommand)
+        deliver(.pause)
+        XCTAssertFalse(fixture.audio.state.isPlaying)
+        deliver(.play)
+        XCTAssertEqual(fixture.audio.resumeCalls, 1)
+        deliver(.pause)
+        XCTAssertFalse(fixture.audio.state.isPlaying)
+        XCTAssertFalse(fixture.audio.state.isStarting)
+        XCTAssertEqual(fixture.nowPlaying.snapshot?.advancesTrackTime, false)
     }
 
     func testRemotePlayAndToggleReconcileStoppedOutputBeforeCheckingCachedState() async throws {
@@ -198,36 +234,40 @@ final class PlaybackSessionTests: XCTestCase {
     }
 
     func testExternalPauseDuringDelayedTrackPreparationImmediatelyUpdatesCurrentTrackPresentation() async throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        await fixture.model.play(track: fixture.first[0])
-        fixture.audio.state.currentTime = 4
-        fixture.media.delayedPath = fixture.first[1].filePath
-        let downloading = expectation(description: "Replacement waits while the current track plays")
-        fixture.media.onDownloadStarted = { downloading.fulfill() }
-        let request = Task { await fixture.model.play(track: fixture.first[1]) }
-        defer {
+        for supportsPreparedTransitions in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.cleanup() }
+            await fixture.model.play(track: fixture.first[0])
+            fixture.audio.supportsPreparedTransitions = supportsPreparedTransitions
+            fixture.audio.state.currentTime = 4
+            fixture.media.delayedPath = fixture.first[1].filePath
+            let downloading = expectation(description: "Replacement waits while the current track plays")
+            fixture.media.onDownloadStarted = { downloading.fulfill() }
+            let request = Task { await fixture.model.play(track: fixture.first[1]) }
+            defer {
+                request.cancel()
+                fixture.media.releaseDownload()
+            }
+
+            await fulfillment(of: [downloading], timeout: eventTimeout)
+            XCTAssertTrue(fixture.audio.state.isPlaying)
+            XCTAssertEqual(fixture.model.preparingTrackTitle, fixture.first[1].displayName)
+
+            // A phone call interrupts the old track even while another file downloads.
+            fixture.audio.state.isPlaying = false
+
+            XCTAssertEqual(fixture.activity.snapshot?.isPlaying, false)
+            XCTAssertEqual(fixture.activity.snapshot?.advancesTrackTime, false)
+            XCTAssertEqual(fixture.activity.snapshot?.currentTime, 4)
+            XCTAssertEqual(fixture.activity.snapshot?.trackID, fixture.first[0].id)
+            XCTAssertEqual(fixture.nowPlaying.snapshot, fixture.activity.snapshot)
+
             request.cancel()
             fixture.media.releaseDownload()
+            await request.value
+            XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [fixture.first[0].filePath])
+            XCTAssertNil(fixture.model.preparingTrackTitle)
         }
-
-        await fulfillment(of: [downloading], timeout: eventTimeout)
-        XCTAssertTrue(fixture.audio.state.isPlaying)
-        XCTAssertEqual(fixture.model.preparingTrackTitle, fixture.first[1].displayName)
-
-        // A phone call interrupts the old track even while another file downloads.
-        fixture.audio.state.isPlaying = false
-
-        XCTAssertEqual(fixture.activity.snapshot?.isPlaying, false)
-        XCTAssertEqual(fixture.activity.snapshot?.currentTime, 4)
-        XCTAssertEqual(fixture.activity.snapshot?.trackID, fixture.first[0].id)
-        XCTAssertEqual(fixture.nowPlaying.snapshot, fixture.activity.snapshot)
-
-        request.cancel()
-        fixture.media.releaseDownload()
-        await request.value
-        XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [fixture.first[0].filePath])
-        XCTAssertNil(fixture.model.preparingTrackTitle)
     }
 
     func testPauseInvalidatesDelayedDownloadWithoutReplacingCurrentTrack() async throws {
@@ -428,6 +468,169 @@ final class PlaybackSessionTests: XCTestCase {
         XCTAssertEqual(RadioPreferences(defaults: fixture.defaults).load(), fixture.model.radioSettings)
         XCTAssertTrue(fixture.audio.loadedURLs.isEmpty)
         XCTAssertEqual(fixture.audio.resumeCalls, 0)
+    }
+
+    func testSpeculativeReplacementFailureCannotStartNewAudioOrShowAnAlert() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        fixture.audio.supportsPreparedTransitions = true
+        fixture.audio.onLoad = { _ in fixture.audio.state.currentTime = fixture.audio.state.duration }
+        let rejected = expectation(description: "Output lost during speculative preparation")
+        fixture.audio.rejectNextReplacement = true
+        fixture.audio.onRejectReplacement = { rejected.fulfill() }
+
+        await fixture.model.play(track: fixture.first[0])
+        await fulfillment(of: [rejected], timeout: eventTimeout)
+
+        XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [fixture.first[0].filePath])
+        XCTAssertEqual(fixture.model.selectedTrackID, fixture.first[0].id)
+        XCTAssertNil(fixture.model.importError)
+    }
+
+    func testTrackFinishingDuringColdStartContinuesTheQueueOnce() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let next = expectation(description: "Next track starts")
+        fixture.audio.onLoad = { url in
+            if url.path == fixture.first[0].filePath {
+                fixture.audio.finishTrack()
+            } else {
+                next.fulfill()
+            }
+        }
+        await fixture.model.play(track: fixture.first[0])
+        await fulfillment(of: [next], timeout: eventTimeout)
+        XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [fixture.first[0].filePath, fixture.first[1].filePath])
+        XCTAssertEqual(fixture.model.selectedTrackID, fixture.first[1].id)
+    }
+
+    func testStoppedOutputAndLostPreparedOutputLoadTheSelectedTrackOnce() async throws {
+        for losesOutputDuringSchedule in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.cleanup() }
+            await fixture.model.play(track: fixture.first[0])
+            fixture.audio.supportsPreparedTransitions = true
+            if losesOutputDuringSchedule {
+                fixture.audio.rejectNextReplacement = true
+            } else {
+                await fixture.model.performPlaybackCommand(.pause)
+            }
+
+            await fixture.model.play(track: fixture.second[1])
+
+            XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [fixture.first[0].filePath, fixture.second[1].filePath])
+            XCTAssertEqual(fixture.model.selectedTrackID, fixture.second[1].id)
+            XCTAssertTrue(fixture.audio.state.isPlaying)
+            XCTAssertNil(fixture.model.importError)
+            XCTAssertFalse(fixture.second[1].isCorrupted)
+        }
+    }
+
+    func testRepeatedGraphFailureRebuildsOnceAndUnlocksOnlyAfterSuccess() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let target = fixture.first[1]
+        let failure = PlaybackOutputError(stage: .waitForRenderClock, isRecoverableGraphFailure: true)
+        fixture.audio.startErrors = [failure, failure, failure, failure]
+
+        await fixture.model.play(track: target)
+        XCTAssertEqual(fixture.audio.graphGeneration, 0)
+        XCTAssertEqual(fixture.model.selectedTrackID, target.id)
+        await fixture.model.performPlaybackCommand(.play)
+        XCTAssertEqual(fixture.audio.graphGeneration, 1)
+        XCTAssertNotNil(fixture.model.importError)
+        await fixture.model.performPlaybackCommand(.play)
+        XCTAssertEqual(fixture.audio.graphGeneration, 1)
+        XCTAssertFalse(target.isCorrupted)
+
+        await fixture.model.performPlaybackCommand(.play)
+        XCTAssertTrue(fixture.audio.state.isPlaying)
+        XCTAssertNil(fixture.model.importError)
+        fixture.audio.startErrors = [failure, failure]
+        await fixture.model.play(track: target)
+        await fixture.model.performPlaybackCommand(.play)
+        XCTAssertEqual(fixture.audio.graphGeneration, 2)
+        XCTAssertEqual(fixture.model.selectedTrackID, target.id)
+        XCTAssertTrue(fixture.audio.state.isPlaying)
+    }
+
+    func testResumeAfterBoundedGraphRecoveryKeepsPositionAndQueue() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let target = fixture.first[1]
+        await fixture.model.play(track: target)
+        fixture.model.seek(to: 4)
+        await fixture.model.performPlaybackCommand(.pause)
+        let failure = PlaybackOutputError(stage: .startEngine, isRecoverableGraphFailure: true)
+        fixture.audio.resumeErrors = [failure, failure]
+
+        await fixture.model.performPlaybackCommand(.play)
+        await fixture.model.performPlaybackCommand(.play)
+
+        XCTAssertEqual(fixture.audio.graphGeneration, 1)
+        XCTAssertEqual(fixture.audio.resumeCalls, 3)
+        XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [target.filePath])
+        XCTAssertEqual(fixture.audio.state.currentTime, 4)
+        XCTAssertEqual(fixture.model.selectedTrackID, target.id)
+        XCTAssertTrue(fixture.model.canPlayNext)
+        XCTAssertTrue(fixture.audio.state.isPlaying)
+        XCTAssertNil(fixture.model.importError)
+    }
+
+    func testSessionActivationFailureIsExcludedFromGraphRecovery() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let graphFailure = PlaybackOutputError(stage: .startEngine, isRecoverableGraphFailure: true)
+        fixture.audio.startErrors = [graphFailure, PlaybackOutputError(stage: .activateSession), graphFailure]
+        for _ in 0..<3 { await fixture.model.play(track: fixture.first[0]) }
+        XCTAssertEqual(fixture.audio.graphGeneration, 0)
+        XCTAssertFalse(fixture.first[0].isCorrupted)
+    }
+
+    func testLaterSelectionCancelsDelayedGraphRetry() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let failure = PlaybackOutputError(stage: .startEngine, isRecoverableGraphFailure: true)
+        fixture.audio.startErrors = [failure, failure]
+        let delayed = fixture.first[1]
+        await fixture.model.play(track: delayed)
+        let reached = expectation(description: "Rebuilt graph is opening the selected file")
+        var release: CheckedContinuation<Void, Never>?
+        fixture.audio.beforeStart = {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                reached.fulfill()
+            }
+        }
+        let retry = Task { await fixture.model.performPlaybackCommand(.play) }
+        await fulfillment(of: [reached], timeout: eventTimeout)
+        fixture.audio.beforeStart = nil
+        let newer = fixture.second[0]
+        await fixture.model.play(track: newer)
+        release?.resume()
+        await retry.value
+
+        XCTAssertEqual(fixture.audio.graphGeneration, 1)
+        XCTAssertEqual(fixture.model.selectedTrackID, newer.id)
+        XCTAssertEqual(fixture.audio.loadedURLs.map(\.path), [newer.filePath])
+        XCTAssertNil(fixture.model.importError)
+    }
+
+    func testExternalInterruptionCancelsColdFileRequestBeforeStart() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let target = fixture.first[0]
+        let reached = expectation(description: "Checking file availability")
+        fixture.media.delayedPath = target.filePath
+        fixture.media.onDownloadStarted = { reached.fulfill() }
+        let request = Task { await fixture.model.play(track: target) }
+        await fulfillment(of: [reached], timeout: eventTimeout)
+        fixture.audio.cancelTransportExternally()
+        fixture.media.releaseDownload()
+        await request.value
+        XCTAssertTrue(fixture.audio.loadedURLs.isEmpty)
+        XCTAssertNil(fixture.model.preparingTrackTitle)
+        XCTAssertNil(fixture.model.importError)
     }
 
     func testPreparedPrefetchDoesNotCommitSelectionOrStartAnotherFile() async throws {
@@ -952,6 +1155,18 @@ private final class AudioDouble: AudioPlaying {
     let state = AudioPlaybackState()
     var onTrackFinished: (() -> Void)?
     var supportsPreparedTransitions = false
+    var graphGeneration: UInt = 0
+    var startErrors: [PlaybackOutputError] = []
+    var resumeErrors: [PlaybackOutputError] = []
+    var beforeStart: (() async -> Void)?
+    var rejectNextReplacement = false
+    var onRejectReplacement: (() -> Void)?
+    var onExternalTransportCancellation: (() -> Void)?
+
+    func rebuildAudioGraph() {
+        graphGeneration += 1
+    }
+
     var onTrackStarted: ((AudioPreparedTrack) -> Void)?
     var onTrackReleased: ((AudioPreparedTrack) -> Void)?
     var onTransportCancelled: (() -> Void)?
@@ -984,6 +1199,11 @@ private final class AudioDouble: AudioPlaying {
 
     func scheduleReplacement(_ handle: AudioPreparedTrack, atEnd: Bool) throws {
         guard preparedURLs[handle] != nil else { throw AudioPreparationError.staleHandle }
+        if rejectNextReplacement {
+            rejectNextReplacement = false
+            onRejectReplacement?()
+            throw AudioPreparationError.outputNotReady
+        }
         scheduledHandle = handle
         scheduledAtEnd = atEnd
         onSchedule?(handle, atEnd)
@@ -1022,10 +1242,14 @@ private final class AudioDouble: AudioPlaying {
     }
 
     func cancelTransportExternally() {
+        onExternalTransportCancellation?()
         pause()
     }
 
     func loadAndPlay(url: URL) async throws {
+        if !startErrors.isEmpty { throw startErrors.removeFirst() }
+        await beforeStart?()
+        try Task.checkCancellation()
         if invalidPaths.contains(url.path) { throw PlaybackError.invalidAudioFile }
         loadedURLs.append(url)
         state.duration = 10
@@ -1038,6 +1262,10 @@ private final class AudioDouble: AudioPlaying {
 
     func play() -> Task<Void, Error>? {
         resumeCalls += 1
+        if !resumeErrors.isEmpty {
+            let error = resumeErrors.removeFirst()
+            return Task { throw error }
+        }
         state.isPlaying = state.duration > 0
         state.advancesTrackTime = state.isPlaying
         state.isStarting = false

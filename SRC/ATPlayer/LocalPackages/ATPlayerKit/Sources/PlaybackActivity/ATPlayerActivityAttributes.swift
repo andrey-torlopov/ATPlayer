@@ -18,6 +18,8 @@ public nonisolated struct ATPlayerActivityAttributes: ActivityAttributes, Sendab
         public let canPlayNext: Bool
         public let languageCode: String?
 
+        public var showsRunningTimer: Bool { isPlaying && (advancesTrackTime ?? isPlaying) }
+
         public init(trackID: UUID, trackTitle: String, artistName: String, duration: TimeInterval,
                     currentTime: TimeInterval, isPlaying: Bool, playbackStartDate: Date,
                     canPlayPrevious: Bool, canPlayNext: Bool, languageCode: String? = nil,

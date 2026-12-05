@@ -19,6 +19,10 @@ public final class PlayerApplication: ObservableObject {
     @Published private var isFolderPresentationActive = false
 
     public init() throws {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        PlaybackTrace.event("app.start version=\(version) build=\(build) os=\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)")
         container = try PlaylistStorageService.createContainer()
         let folderAccess = FolderAccessService()
         let player = ATPlayerViewModel(
@@ -68,6 +72,17 @@ public final class PlayerApplication: ObservableObject {
         })
     }
 
+    public func sceneChanged(to phase: ScenePhase) {
+        switch phase {
+        case .active:
+            PlaybackTrace.event("scene.active")
+            becameActive()
+        case .inactive: PlaybackTrace.event("scene.inactive")
+        case .background: PlaybackTrace.event("scene.background")
+        @unknown default: break
+        }
+    }
+
     public func becameActive() {
         player.refreshPlaybackPresentation()
         if libraryMode == .folders { folders.refresh() }
@@ -82,11 +97,15 @@ public final class PlayerApplication: ObservableObject {
         case "next": command = .next
         default: return
         }
-        Task { await player.performPlaybackCommand(command) }
+        let event = PlaybackTrace.event("url.command action=\(command.traceName)")
+        Task {
+            await PlaybackTrace.$commandID.withValue(event) { await player.performPlaybackCommand(command) }
+        }
     }
 
     fileprivate func perform(_ command: PlaybackCommand) async {
-        await player.performPlaybackCommand(command)
+        let event = PlaybackTrace.event("intent.command action=\(command.traceName)")
+        await PlaybackTrace.$commandID.withValue(event) { await player.performPlaybackCommand(command) }
     }
 }
 

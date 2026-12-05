@@ -8,7 +8,7 @@ struct ContentView: View {
     var body: some View {
         application.rootView()
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { application.becameActive() }
+                application.sceneChanged(to: phase)
             }
             .onOpenURL(perform: application.openURL)
     }
