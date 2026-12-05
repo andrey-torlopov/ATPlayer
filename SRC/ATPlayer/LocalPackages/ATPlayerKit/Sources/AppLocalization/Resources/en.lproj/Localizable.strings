@@ -212,3 +212,17 @@
 "Максимальный уровень помех" = "Maximum interference level";
 "Фон радио эффекта" = "Radio effect background";
 "Постоянный уровень; 0 разрешает тишину" = "Background level; 0 allows silence";
+"Тип помех" = "Interference type";
+"Классический" = "Classic";
+"Ретро 07" = "Retro 07";
+"Ретро 08" = "Retro 08";
+"Звон 09" = "Ringing 09";
+"Ретро 10" = "Retro 10";
+"Затухание 11" = "Fading 11";
+"Случайно" = "Random";
+"Сейчас" = "Now";
+"Визуальные помехи" = "Visual interference";
+"Слегка постучите по корпусу телефона, чтобы настроить изображение" = "Gently tap the phone casing to tune the picture";
+"Датчик движения временно недоступен" = "Motion sensor temporarily unavailable";
+"Визуальные помехи временно недоступны" = "Visual interference temporarily unavailable";
+"Некоторые варианты помех недоступны" = "Some interference sources are unavailable";

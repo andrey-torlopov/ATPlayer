@@ -5,6 +5,7 @@ import Combine
 import Foundation
 import OSLog
 import PlaybackDomain
+import RadioDSP
 
 // AVAudioSession activation is synchronous on the supported iOS SDK. A Task
 // created by the MainActor service would still run on the UI executor.
@@ -84,7 +85,10 @@ public final class AudioPlaybackService: AudioPlaying {
 
     private var isPlaying: Bool {
         get { state.isPlaying }
-        set { state.isPlaying = newValue }
+        set {
+            state.isPlaying = newValue
+            if !newValue, state.radioNoiseAmount != 0 { state.radioNoiseAmount = 0 }
+        }
     }
     private var isStarting: Bool {
         get { state.isStarting }
@@ -127,6 +131,7 @@ public final class AudioPlaybackService: AudioPlaying {
     private var activeGate: RadioAudioUnit? { activeGateNode?.auAudioUnit as? RadioAudioUnit }
     private var standbyGate: RadioAudioUnit? { standbyGateNode?.auAudioUnit as? RadioAudioUnit }
     private var radioSettings = RadioSettings()
+    private var retainedRadioSourceState: RadioDSPSourceState?
     private var radioGraphTask: Task<Void, Never>?
     private var coordinator = PreparedPlaybackCoordinator()
     private struct PreparedFile {
@@ -166,7 +171,8 @@ public final class AudioPlaybackService: AudioPlaying {
         reconcilePlaybackState()
         let previous = radioSettings
         radioSettings = settings
-        radioUnit?.apply(effectIntensity: settings.effectIntensity, backgroundIntensity: settings.backgroundIntensity)
+        radioUnit?.apply(settings: settings)
+        updateRadioPresentation()
         if state.radioTemporarilyUnavailable, !settings.isBypassed, previous != settings {
             radioGraphTask = nil
             Task { @MainActor [weak self] in await self?.ensureRadioGraph() }
@@ -275,6 +281,21 @@ public final class AudioPlaybackService: AudioPlaying {
             commitReplacement(plan)
         }
         state.radioPhase = radioUnit?.radioPhase ?? .bypassed
+        updateRadioPresentation()
+    }
+
+    private func updateRadioPresentation() {
+        let noiseAmount = isPlaying && !radioSettings.isBypassed && !state.radioTemporarilyUnavailable
+            ? radioUnit?.radioNoiseAmount ?? 0 : 0
+        if state.radioNoiseAmount != noiseAmount { state.radioNoiseAmount = noiseAmount }
+        guard let radioUnit else { return }
+        let current = radioUnit.currentNoiseType
+        if state.radioCurrentNoiseType != current { state.radioCurrentNoiseType = current }
+        // Publish the current concrete source before unavailable choices so the
+        // feature can roll back a stale saved selection to the audible variant.
+        if state.radioUnavailableNoiseTypes != radioUnit.unavailableNoiseTypes {
+            state.radioUnavailableNoiseTypes = radioUnit.unavailableNoiseTypes
+        }
     }
 
     private func commitReplacement(_ plan: PreparedPlaybackCoordinator.Plan) {
@@ -348,6 +369,9 @@ public final class AudioPlaybackService: AudioPlaying {
             guard let self else { return }
             do {
                 let unit = try await RadioAudioUnit.makeAVAudioUnit()
+                if let radio = unit.auAudioUnit as? RadioAudioUnit {
+                    try await radio.prepareReferences(sampleRate: self.musicMixer.outputFormat(forBus: 0).sampleRate)
+                }
                 let firstGate = try await RadioAudioUnit.makeSourceGate()
                 let secondGate = try await RadioAudioUnit.makeSourceGate()
                 try Task.checkCancellation()
@@ -372,8 +396,8 @@ public final class AudioPlaybackService: AudioPlaying {
                 self.radioNode = unit
                 self.activeGateNode = firstGate
                 self.standbyGateNode = secondGate
-                self.radioUnit?.apply(effectIntensity: self.radioSettings.effectIntensity,
-                                      backgroundIntensity: self.radioSettings.backgroundIntensity)
+                self.radioUnit?.restoreSourcePlaybackState(self.retainedRadioSourceState)
+                self.radioUnit?.apply(settings: self.radioSettings)
                 self.radioUnit?.setTransport(active: self.isPlaying)
                 self.state.radioTemporarilyUnavailable = false
                 if wasRunning { graphEngine.prepare(); try graphEngine.start() }
@@ -382,6 +406,7 @@ public final class AudioPlaybackService: AudioPlaying {
                 // the user's file invalid or erase the saved radio preferences.
                 guard self.engine === graphEngine else { return }
                 self.state.radioTemporarilyUnavailable = true
+                self.updateRadioPresentation()
                 Self.logger.error("Radio processing unavailable; the session uses dry playback")
             }
         }
@@ -625,8 +650,7 @@ public final class AudioPlaybackService: AudioPlaying {
                 guard self.scheduleGeneration == generation, self.currentFile === file else {
                     throw CancellationError()
                 }
-                self.radioUnit?.apply(effectIntensity: self.radioSettings.effectIntensity,
-                                      backgroundIntensity: self.radioSettings.backgroundIntensity)
+                self.radioUnit?.apply(settings: self.radioSettings)
                 self.scheduleFile(file, from: offset, generation: generation)
                 let sourceFrame = try await self.waitForSourceProgress(generation: generation)
                 self.isStarting = false
@@ -643,6 +667,7 @@ public final class AudioPlaybackService: AudioPlaying {
                 self.radioUnit?.setTransport(active: false)
                 self.activeStartFrame = nil
                 self.state.radioPhase = .bypassed
+                self.updateRadioPresentation()
                 if let failure = error as? PlaybackOutputError {
                     PlaybackTrace.event("audio startupFailed playback=\(self.activePlaybackID) graph=\(self.graphGeneration) stage=\(failure.stage.rawValue) domain=\(failure.systemDomain ?? "-") code=\(failure.systemCode.map(String.init) ?? "-") recoverable=\(failure.isRecoverableGraphFailure)")
                 }
@@ -744,6 +769,8 @@ public final class AudioPlaybackService: AudioPlaying {
             isRebuildingGraph = true
             defer { isRebuildingGraph = false }
             engine.stop()
+            retainedRadioSourceState = radioUnit?.sourcePlaybackState ?? retainedRadioSourceState
+            updateRadioPresentation()
             engine.disconnectNodeOutput(playerNode)
             engine.disconnectNodeOutput(standbyNode)
             engine.disconnectNodeOutput(equalizer)
@@ -757,6 +784,7 @@ public final class AudioPlaybackService: AudioPlaying {
             engine.connect(standbyNode, to: musicMixer, fromBus: 0, toBus: 1, format: nil)
             engine.connect(equalizer, to: engine.mainMixerNode, format: nil)
             state.radioTemporarilyUnavailable = true
+            updateRadioPresentation()
             engine.prepare()
             do {
                 try engine.start()
@@ -904,6 +932,7 @@ public final class AudioPlaybackService: AudioPlaying {
         radioGraphTask?.cancel()
         radioGraphTask = nil
         engine.stop()
+        retainedRadioSourceState = radioUnit?.sourcePlaybackState ?? retainedRadioSourceState
         engine.mainMixerNode.removeTap(onBus: 0)
         radioNode = nil
         activeGateNode = nil

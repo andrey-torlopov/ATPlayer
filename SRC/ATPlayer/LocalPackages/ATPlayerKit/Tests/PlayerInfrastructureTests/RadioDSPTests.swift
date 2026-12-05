@@ -34,6 +34,7 @@ final class RadioDSPTests: XCTestCase {
             XCTAssertEqual(right[i], -input[i - delay])
         }
         XCTAssertEqual(RadioDSPCurrentPhase(dsp), RadioDSPPhaseBypassed)
+        XCTAssertEqual(RadioDSPNoiseAmount(dsp), 0)
         XCTAssertEqual(RadioDSPInterferenceCount(dsp), 0)
     }
 
@@ -45,12 +46,15 @@ final class RadioDSPTests: XCTestCase {
         var left = [Float](repeating: 0.2, count: 24_000)
         var right = left
         XCTAssertFalse(process(dsp, left: &left, right: &right))
+        XCTAssertEqual(RadioDSPNoiseAmount(dsp), 1, accuracy: 0.000001)
         RadioDSPSetTransport(dsp, false)
+        XCTAssertEqual(RadioDSPNoiseAmount(dsp), 0, "Pause must reset the meter before another callback")
         left = [Float](repeating: 0.5, count: 1_024)
         right = left
         XCTAssertTrue(process(dsp, left: &left, right: &right, time: 24_000))
         XCTAssertTrue(left.allSatisfy { $0 == 0 })
         XCTAssertTrue(right.allSatisfy { $0 == 0 })
+        XCTAssertEqual(RadioDSPNoiseAmount(dsp), 0)
     }
 
     func testStopThenPlayBeforeNextRenderCannotLeakBufferedAudioOrNoise() throws {
@@ -68,6 +72,7 @@ final class RadioDSPTests: XCTestCase {
             _ = process(dsp, left: &left, right: &right)
             RadioDSPSetTransport(dsp, false)
             RadioDSPSetTransport(dsp, true)
+            XCTAssertEqual(RadioDSPNoiseAmount(dsp), 0, "Play cannot republish the previous transport's meter")
             left = [Float](repeating: 0, count: 48_000)
             right = left
             let silent = process(dsp, left: &left, right: &right, time: 24_000)
@@ -371,6 +376,8 @@ final class RadioDSPTests: XCTestCase {
         XCTAssertEqual(maximumChannelDifference, 0, accuracy: 0.000001)
         XCTAssertEqual(RadioDSPInterferenceCount(dsp), 0,
                        "A silent passage keeps its background but must not start new random events")
+        XCTAssertEqual(RadioDSPNoiseAmount(dsp), 1, accuracy: 0.000001,
+                       "The meter must retain a background that is still audible over a silent passage")
     }
 
     func testZeroBackgroundInterferenceFadesDuringSilentPassage() throws {
@@ -386,6 +393,7 @@ final class RadioDSPTests: XCTestCase {
         _ = process(dsp, left: &left, right: &right, time: 48_000)
         XCTAssertTrue(left.suffix(48_000).allSatisfy { abs($0) < 0.000001 })
         XCTAssertTrue(right.suffix(48_000).allSatisfy { abs($0) < 0.000001 })
+        XCTAssertEqual(RadioDSPNoiseAmount(dsp), 0)
     }
 
     func testMonoAndStereoStayFiniteAcrossSampleRatesAndInputShapes() throws {
@@ -450,6 +458,7 @@ final class RadioDSPTests: XCTestCase {
         let player = AVAudioPlayerNode()
         let node = try await RadioAudioUnit.makeAVAudioUnit()
         let radio = try XCTUnwrap(node.auAudioUnit as? RadioAudioUnit)
+        XCTAssertEqual(radio.radioNoiseAmount, 0, "An unallocated unit has no rendered interference")
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2))
         engine.attach(player)
         engine.attach(node)
@@ -483,8 +492,10 @@ final class RadioDSPTests: XCTestCase {
         XCTAssertGreaterThan(peak, 0.005)
         XCTAssertLessThan(peak, 0.1, "A silent intro uses the conservative 0.02 RMS reference")
         XCTAssertEqual(radio.radioPhase, .receiving)
+        XCTAssertEqual(radio.radioNoiseAmount, 1, accuracy: 0.000001)
         XCTAssertGreaterThanOrEqual(radio.renderedSampleTime, 48_000)
         radio.setTransport(active: false)
+        XCTAssertEqual(radio.radioNoiseAmount, 0)
         XCTAssertEqual(try engine.renderOffline(1_024, to: output), .success)
         for channel in 0..<2 {
             let samples = try XCTUnwrap(output.floatChannelData?[channel])

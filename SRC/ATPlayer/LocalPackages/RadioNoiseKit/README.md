@@ -123,3 +123,23 @@ Both UI levels first map through `effectiveLevel = 7 × uiLevel / 10`, then use 
 Supply a continuous texture even through intervals between events. For recorded PCM, set a fixed positive reference RMS using `RadioInterferenceSetNoiseRMS`; reset preserves that configuration. This path divides by the calibrated RMS (minimum 0.0001), with only a pathological ±32 bound; it preserves the source crest and does not apply the adaptive ±3 bound below. Zero selects legacy adaptive normalization for procedural textures. A 250 ms EMA of its squared amplitude controls normalization, with RMS floor 0.04 and normalized sample bound ±3. The output `noiseSample` already includes normalization, the background/event balance and supplied unattenuated music RMS; `normalizedNoise` additionally exposes the bounded unit texture for diagnostics or another host's mixing logic. Normalization limits transient peaks, so a particular interval is not guaranteed to hit the RMS target exactly. Music RMS is additionally smoothed over 4 ms so the silence gate does not cut noise in one sample; zero settles to exact silence once this short tail falls below 0.0000001. Nonfinite values map to zero.
 
 The host owns unattenuated source metering, transport gates and the final limiter. ATPlayer and NoiseDemo meter source power over 1 second and freeze the reference during an event. With positive background they retain the last audible reference across musical silence; a conservative RMS reference of 0.02 supplies a silent introduction before music has been measured. New events remain gated by audible source. With background zero, the existing 0.5-second quiet-source guard suppresses noise. Pause/Stop/EOF explicitly stop transport or the engine and silence the background. ATPlayer preserves its existing true-peak protection and 64-frame latency. The generator alone is not an output safety limiter.
+
+## Reference catalog and shuffled playback
+
+`RadioNoiseAssets.loadReference(_:sampleRate:)` prepares the six bundled references.
+Slot 0 is the existing balanced reference 12; slots 1–5 correspond to references
+07–11. The added WAVs are unchanged copies with SHA-256 provenance in
+`Sources/RadioNoiseAssets/Resources/RadioReferences.provenance.json`. Their runtime
+preparation converts to mono at the output rate and applies one fixed gain toward
+RMS 0.03, bounded to keep PCM peaks below 0.95. Duration, pauses and the envelope
+are retained. No local silence removal or two-pass balancing is applied to those
+five sources. Perceptual acceptance still requires listening on the device.
+
+`RadioTextureBank` installs all PCM while stopped. Its render-owner API uses fixed
+arrays, continuous sample readers and a raised-cosine crossfade (up to 200 ms).
+Selection 6 shuffles every available source once per cycle and avoids an identical
+source at the next cycle's boundary. Natural recording endings drive transitions;
+there are no render-time file loads, allocations or callbacks. The bank's snapshot
+carries sample positions as fractions, the random generator, current crossfade and
+remaining shuffled bag across an audio graph/sample-rate rebuild. Capture/restore
+is strictly render-owner or stopped-host only.

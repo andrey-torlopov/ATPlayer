@@ -44,6 +44,8 @@ struct ATPlayerRootViewV1: View {
             let retainedSize = retainedStandardSize(current: geometry.size, isLandscape: isLandscape)
 
             NavigationStack {
+                RetroPlayerSurface(viewModel: viewModel,
+                                   isVisible: isRootVisible && !hasBlockingPresentation && !showsAmbientError) {
                 ZStack {
                     // An overlay preserves library/editor identities without letting the retained
                     // portrait height enlarge the landscape canvas or move its center offscreen.
@@ -69,6 +71,9 @@ struct ATPlayerRootViewV1: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.background.ignoresSafeArea())
+                }
+                // Paint safe areas outside the nested snapshot host too.
                 .background(theme.background.ignoresSafeArea())
                 .onAppear { isRootVisible = true }
                 .onDisappear { isRootVisible = false }

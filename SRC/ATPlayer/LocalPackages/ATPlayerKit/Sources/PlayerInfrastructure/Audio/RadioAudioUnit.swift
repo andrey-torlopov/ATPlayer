@@ -52,6 +52,15 @@ final class RadioAudioUnit: AUAudioUnit {
     private var sourceGateMode = false
     private var effectIntensity = 0
     private var backgroundIntensity = 0
+    private var noiseType: RadioNoiseType = .classic
+    private var retainedSourceState: RadioDSPSourceState?
+    private(set) var unavailableNoiseTypes: [RadioNoiseType] = []
+    private struct PreparedReferences: Sendable {
+        let sampleRate: Double
+        let samples: [RadioNoiseReference: RadioNoiseSample]
+        let failedReferences: [RadioNoiseReference]
+    }
+    private var preparedReferences: PreparedReferences?
     private var transportActive = false
     private var sourceCloseFrame = Int64.max
     private var remainingDuration: TimeInterval = 0
@@ -97,6 +106,27 @@ final class RadioAudioUnit: AUAudioUnit {
         return unit
     }
 
+    /// The app prewarms file decoding off MainActor before attaching the unit.
+    /// A host that allocates directly still has the synchronous stopped-host path.
+    func prepareReferences(sampleRate: Double) async throws {
+        guard !sourceGateMode else { return }
+        let task = Task.detached(priority: .userInitiated) {
+            var samples: [RadioNoiseReference: RadioNoiseSample] = [:]
+            var failed: [RadioNoiseReference] = []
+            for reference in RadioNoiseReference.allCases {
+                try Task.checkCancellation()
+                do { samples[reference] = try RadioNoiseAssets.loadReference(reference, sampleRate: sampleRate) }
+                catch { failed.append(reference) }
+            }
+            return PreparedReferences(sampleRate: sampleRate, samples: samples, failedReferences: failed)
+        }
+        let prepared = try await withTaskCancellationHandler(operation: {
+            try await task.value
+        }, onCancel: { task.cancel() })
+        try Task.checkCancellation()
+        preparedReferences = prepared
+    }
+
     override var inputBusses: AUAudioUnitBusArray { inputs }
     override var outputBusses: AUAudioUnitBusArray { outputs }
     override var canProcessInPlace: Bool { true }
@@ -122,15 +152,44 @@ final class RadioAudioUnit: AUAudioUnit {
         }
         do {
             if !sourceGateMode {
-                // Decode/resample/copy before exposing the kernel to rendering.
-                // A missing recording fails allocation and reaches the host's
-                // unavailable path; it must not silently restore synthetic hiss.
-                let sample = try RadioNoiseAssets.loadReference12(sampleRate: format.sampleRate, balanced: true)
-                let installed = sample.samples.withUnsafeBufferPointer {
-                    RadioDSPSetReferenceSample(newKernel, $0.baseAddress, UInt64($0.count))
+                // Immutable source bank: all decoding/copying finishes before the
+                // render pointer is published. A failed asset is explicitly listed;
+                // valid variants remain usable without synthesizing substitutes.
+                var unavailable: [RadioNoiseType] = []
+                for reference in RadioNoiseReference.allCases {
+                    do {
+                        let sample: RadioNoiseSample
+                        if let preparedReferences, preparedReferences.sampleRate == format.sampleRate {
+                            guard !preparedReferences.failedReferences.contains(reference),
+                                  let prepared = preparedReferences.samples[reference] else {
+                                throw RadioNoiseAssetError.missingReference
+                            }
+                            sample = prepared
+                        } else {
+                            // A route may change after prewarming; conversion is
+                            // then performed during stopped graph allocation.
+                            sample = try RadioNoiseAssets.loadReference(reference, sampleRate: format.sampleRate)
+                        }
+                        let installed = sample.samples.withUnsafeBufferPointer {
+                            RadioDSPSetNoiseSource(newKernel, UInt32(reference.rawValue), $0.baseAddress, UInt64($0.count))
+                        }
+                        if !installed, let type = RadioNoiseType(sourceIndex: reference.rawValue) { unavailable.append(type) }
+                    } catch {
+                        if let type = RadioNoiseType(sourceIndex: reference.rawValue) { unavailable.append(type) }
+                    }
                 }
-                guard installed else {
+                unavailableNoiseTypes = unavailable
+                guard RadioDSPHasReferenceSample(newKernel) else {
                     throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization))
+                }
+                if var retainedSourceState { _ = RadioDSPRestoreSourceState(newKernel, &retainedSourceState) }
+                if !RadioDSPSetNoiseType(newKernel, UInt32(noiseType.sourceIndex)) {
+                    // The unavailable selection is reported; retain a restored
+                    // current source or Classic, otherwise the first valid slot.
+                    let mask = RadioDSPAvailableNoiseSources(newKernel)
+                    let fallback = RadioNoiseType.sources.first { mask & (1 << $0.sourceIndex) != 0 } ?? .classic
+                    noiseType = fallback
+                    _ = RadioDSPSetNoiseType(newKernel, UInt32(fallback.sourceIndex))
                 }
             }
         } catch {
@@ -165,6 +224,10 @@ final class RadioAudioUnit: AUAudioUnit {
 
     private func clearRenderResources() {
         // AVAudioUnit's resource lifecycle guarantees that rendering has stopped.
+        if let kernel, !sourceGateMode {
+            var snapshot = RadioDSPSourceState()
+            if RadioDSPGetSourceState(kernel, &snapshot) { retainedSourceState = snapshot }
+        }
         renderResources.pointee.kernel = nil
         renderResources.pointee.left = nil
         renderResources.pointee.right = nil
@@ -179,6 +242,34 @@ final class RadioAudioUnit: AUAudioUnit {
         self.effectIntensity = max(0, min(10, effectIntensity))
         self.backgroundIntensity = max(0, min(self.effectIntensity, backgroundIntensity))
         RadioDSPSetSettings(kernel, Int32(self.effectIntensity), Int32(self.backgroundIntensity))
+    }
+
+    @discardableResult
+    func apply(settings: RadioSettings) -> Bool {
+        let accepted = kernel == nil || sourceGateMode || RadioDSPSetNoiseType(kernel, UInt32(settings.noiseType.sourceIndex))
+        if accepted { noiseType = settings.noiseType }
+        apply(effectIntensity: settings.effectIntensity, backgroundIntensity: settings.backgroundIntensity)
+        return accepted
+    }
+
+    /// Engine must be stopped before reading/writing this snapshot. Deallocation
+    /// caches it too, so engine.stop() is allowed to release the kernel first.
+    var sourcePlaybackState: RadioDSPSourceState? {
+        if let kernel, !sourceGateMode {
+            var snapshot = RadioDSPSourceState()
+            if RadioDSPGetSourceState(kernel, &snapshot) { return snapshot }
+        }
+        return retainedSourceState
+    }
+
+    func restoreSourcePlaybackState(_ state: RadioDSPSourceState?) {
+        retainedSourceState = state
+        if var state, let kernel { _ = RadioDSPRestoreSourceState(kernel, &state) }
+    }
+
+    var currentNoiseType: RadioNoiseType {
+        if let kernel { return RadioNoiseType(sourceIndex: Int(RadioDSPCurrentNoiseSource(kernel))) ?? .classic }
+        return noiseType == .random ? .classic : noiseType
     }
 
     func setTransport(active: Bool) {
@@ -200,6 +291,7 @@ final class RadioAudioUnit: AUAudioUnit {
     /// The sample is immutable for the allocated graph's lifetime.
     var hasReferenceSample: Bool { RadioDSPHasReferenceSample(kernel) }
     var renderSampleRate: Double { outputBus.format.sampleRate }
+    var radioNoiseAmount: Double { RadioDSPNoiseAmount(kernel) }
     var radioPhase: RadioPhase {
         switch RadioDSPCurrentPhase(kernel) {
         case RadioDSPPhaseReceiving: return .receiving

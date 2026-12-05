@@ -91,3 +91,20 @@ void RadioSampleRender(RadioSamplePlayer *player, float *mono, uint32_t frames) 
     for (uint32_t i = 0; i < frames; ++i) mono[i] = player->next();
 }
 void RadioSampleReset(RadioSamplePlayer *player, uint64_t seed) { if (player) player->reset(seed); }
+
+uint64_t RadioSampleFramesUntilEnd(const RadioSamplePlayer *p) { return p ? p->count - p->position : 0; }
+uint64_t RadioSampleFrameCount(const RadioSamplePlayer *p) { return p ? p->count : 0; }
+bool RadioSampleGetPlaybackState(const RadioSamplePlayer *p, RadioSamplePlaybackState *state) {
+    if (!p || !state) return false;
+    *state = {double(p->position) / double(p->count), double(p->incoming) / double(p->count), p->random.state};
+    return true;
+}
+bool RadioSampleSetPlaybackState(RadioSamplePlayer *p, const RadioSamplePlaybackState *state) {
+    if (!p || !state || !std::isfinite(state->positionFraction) || !std::isfinite(state->incomingFraction)
+        || state->positionFraction < 0 || state->positionFraction >= 1
+        || state->incomingFraction < 0 || state->incomingFraction > 0.26) return false;
+    p->position = std::min(p->count - 1, uint64_t(std::llround(state->positionFraction * double(p->count))));
+    p->incoming = std::min(p->count / 4, uint64_t(std::llround(state->incomingFraction * double(p->count))));
+    p->random.state = state->randomState;
+    return true;
+}

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "RadioInterference.h"
 #include "RadioSamplePlayer.h"
+#include "RadioTextureBank.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

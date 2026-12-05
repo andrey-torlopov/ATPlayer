@@ -28,6 +28,7 @@ public struct PlayerView: View {
         ATPlayerRootView(viewModel: viewModel, folderLibrary: folderLibrary,
                          onLibraryModeChange: onLibraryModeChange,
                          isFolderPresentationActive: isFolderPresentationActive)
+            .environment(\.retroWillPlayFeedback, viewModel.retroEffects.suppressOwnFeedback)
             .preferredColorScheme(PlayerAppearance(rawValue: appearance)?.colorScheme)
             .environment(\.locale, Locale(identifier: language))
     }

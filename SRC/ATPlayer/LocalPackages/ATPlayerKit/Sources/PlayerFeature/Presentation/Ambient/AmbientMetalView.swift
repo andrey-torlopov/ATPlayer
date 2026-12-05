@@ -2,6 +2,7 @@ import Combine
 import MetalKit
 import OSLog
 import PlaybackDomain
+import RetroInterferenceVisual
 import SwiftUI
 
 /// A decorative surface. The fallback stays behind Metal, including during setup failures.
@@ -167,6 +168,11 @@ private struct AmbientMetalSurface: UIViewRepresentable {
         }
         context.coordinator.renderer = renderer
         view.delegate = renderer
+        view.snapshotCleanup = { [weak renderer] in renderer?.releaseSnapshot() }
+        view.snapshotProvider = { [weak renderer, weak view] in
+            guard let view else { return nil }
+            return renderer?.snapshotImage(in: view)
+        }
         let coordinator = context.coordinator
         view.onWindowChange = { [weak coordinator] view in
             coordinator?.refreshActivity(in: view)
@@ -207,13 +213,21 @@ private struct AmbientMetalSurface: UIViewRepresentable {
         view.enableSetNeedsDisplay = false
         view.delegate = nil
         view.onWindowChange = nil
+        view.snapshotProvider = nil
+        view.snapshotCleanup = nil
         view.releaseDrawables()
     }
 }
 
 /// Owns drawable sizing so resizing a paused surface also produces a fresh static frame.
 @MainActor
-private final class AmbientDrawableView: MTKView {
+private final class AmbientDrawableView: MTKView, RetroSnapshotLayerProviding {
+    var snapshotProvider: (() -> CGImage?)?
+    var snapshotCleanup: (() -> Void)?
+
+    func retroSnapshotImage() -> CGImage? { snapshotProvider?() }
+    func retroSnapshotDidStop() { snapshotCleanup?() }
+
     var resolutionScale: CGFloat = 0.5 {
         didSet {
             if oldValue != resolutionScale { setNeedsLayout() }

@@ -1,11 +1,24 @@
 #ifndef RADIO_SAMPLE_PLAYER_H
 #define RADIO_SAMPLE_PLAYER_H
 #include <stdint.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct RadioSamplePlayer RadioSamplePlayer;
+
+/// Rate-independent snapshot. Capture/restore only on the render owner or while stopped.
+typedef struct {
+    double positionFraction;
+    double incomingFraction;
+    uint64_t randomState;
+} RadioSamplePlaybackState;
+uint64_t RadioSampleFramesUntilEnd(const RadioSamplePlayer *player);
+uint64_t RadioSampleFrameCount(const RadioSamplePlayer *player);
+bool RadioSampleGetPlaybackState(const RadioSamplePlayer *player, RadioSamplePlaybackState *state);
+bool RadioSampleSetPlaybackState(RadioSamplePlayer *player, const RadioSamplePlaybackState *state);
+
 
 /// Copies mono Float32 PCM already converted to sampleRate (8–384 kHz).
 /// Allocate/destroy only outside render. Returns NULL for invalid, nonfinite or

@@ -15,6 +15,9 @@ constexpr unsigned detectorTaps = 32;
 // Conservative reference for a playing file that begins with digital silence.
 // Once music is audible, its last measured RMS owns the background level.
 constexpr float silentIntroReferenceRMS = 0.02f;
+// UI 10 maps to effective level 7: 0.30 + 0.075 * (7 - 2).
+constexpr float maximumNoiseRatio = 0.675f;
+constexpr uint32_t noiseAmountScale = 0x00ffffffu;
 // External 8x, 64-tap reconstruction tests include near-Nyquist sweeps and
 // overloaded square edges. Reserve headroom beyond the internal 4x detector.
 constexpr float ceiling = 0.74989421f; // -2.5 dBFS; target reconstructed ceiling -1 dBTP.
@@ -50,6 +53,10 @@ struct RadioDSP {
     std::atomic<int64_t> remainingFrames{0}, rendered{0};
     std::atomic<int64_t> sourceGateClose{std::numeric_limits<int64_t>::max()};
     std::atomic<uint32_t> phase{RadioDSPPhaseBypassed};
+    // Render publishes one bounded envelope snapshot per block. Integer atomics
+    // keep the UI diagnostic lock-free on every supported audio architecture.
+    std::atomic<uint32_t> noiseAmount{0};
+    std::atomic<uint64_t> noiseAmountTransport{0};
     std::atomic<uint64_t> eventCount{0};
     uint32_t seenReset = 0;
     uint64_t seenStop = 0;
@@ -59,8 +66,10 @@ struct RadioDSP {
     RadioInterferencePhase interferencePhase = RadioInterferencePhaseIdle;
     RadioInterferenceGenerator *interference;
     RadioNoiseGenerator *noiseGenerator;
-    RadioSamplePlayer *samplePlayer = nullptr;
-    const uint64_t sampleSeed;
+    RadioTextureBank *textures;
+    std::atomic<uint32_t> selectedSource{0}, reportedSource{0};
+    bool frozenTextureStateValid = false;
+    RadioDSPSourceState frozenTextureState{};
     Ramp effect, protection;
     float rmsSquared = 0, inputPower = 0, referenceRMS = 0;
     int64_t quietFrames = 0;
@@ -76,7 +85,7 @@ struct RadioDSP {
     RadioDSP(double sr, uint32_t ch, uint64_t seed)
         : rate(sr), channels(ch), interference(RadioInterferenceCreate(sr, seed)),
           noiseGenerator(RadioNoiseCreate(sr, 1, seed ^ 0xd1b54a32d192ed03ULL)),
-          sampleSeed(seed ^ 0x94d049bb133111ebULL),
+          textures(RadioTextureBankCreate(sr, seed)),
           rmsAlpha(float(1 - std::exp(-1 / sr))),
           inputPowerAlpha(float(1 - std::exp(-1 / (0.02 * sr)))),
           smoothingAlpha(float(1 - std::exp(-1 / (0.004 * sr)))),
@@ -99,7 +108,7 @@ struct RadioDSP {
     }
 
     ~RadioDSP() {
-        RadioSampleDestroy(samplePlayer);
+        RadioTextureBankDestroy(textures);
         RadioNoiseDestroy(noiseGenerator);
         RadioInterferenceDestroy(interference);
     }
@@ -113,6 +122,7 @@ struct RadioDSP {
         std::fill(std::begin(delayMix), std::end(delayMix), 0);
         std::fill(std::begin(delayProtection), std::end(delayProtection), 0);
         limiterGain = limiterTarget = 1; limiterHold = 0; noiseEnvelope = 0;
+        noiseAmount.store(0, std::memory_order_relaxed);
         rmsSquared = inputPower = referenceRMS = 0; quietFrames = 0;
         effect = {}; protection = {};
         RadioNoiseFlush(noiseGenerator);
@@ -122,9 +132,19 @@ struct RadioDSP {
 
     void controls() {
         const uint32_t packed = settings.load(std::memory_order_acquire);
+        const float previousEffect = requestedEffect;
         requestedEffect = float(std::min<uint32_t>(10, packed & 255));
         requestedBackground = std::min(requestedEffect, float((packed >> 8) & 255));
+        if (requestedEffect == 0 && previousEffect > 0) {
+            frozenTextureStateValid = RadioTextureBankGetState(textures, &frozenTextureState);
+        } else if (requestedEffect > 0 && previousEffect == 0 && frozenTextureStateValid) {
+            // A completed fade resumes the exact frozen timeline. A rapidly
+            // reversed fade keeps continuous PCM rather than jumping backwards.
+            if (effect.value == 0) RadioTextureBankRestoreState(textures, &frozenTextureState);
+            frozenTextureStateValid = false;
+        }
         effect.to(requestedEffect / 10, int64_t(0.2 * rate));
+        RadioTextureBankSelect(textures, selectedSource.load(std::memory_order_acquire));
         uint32_t reset = resetSerial.load(std::memory_order_acquire);
         if (reset != seenReset) {
             seenReset = reset;
@@ -163,23 +183,46 @@ struct RadioDSP {
 RadioDSP *RadioDSPCreate(double rate, uint32_t channels, uint64_t seed) {
     if (!std::isfinite(rate) || rate < 8000 || rate > 384000 || channels < 1 || channels > 2) return nullptr;
     auto *dsp = new (std::nothrow) RadioDSP(rate, channels, seed);
-    if (dsp && (!dsp->noiseGenerator || !dsp->interference)) { delete dsp; return nullptr; }
+    if (dsp && (!dsp->noiseGenerator || !dsp->interference || !dsp->textures)) { delete dsp; return nullptr; }
     return dsp;
 }
 void RadioDSPDestroy(RadioDSP *dsp) { delete dsp; }
 uint32_t RadioDSPLatencyFrames() { return latency; }
 bool RadioDSPSetReferenceSample(RadioDSP *d, const float *pcm, uint64_t frames) {
-    if (!d) return false;
-    auto *sample = RadioSampleCreate(d->rate, pcm, frames, d->sampleSeed);
-    if (!sample) return false;
-    const float rms = RadioSampleRMS(sample);
-    if (!std::isfinite(rms) || rms <= 0) { RadioSampleDestroy(sample); return false; }
-    RadioSampleDestroy(d->samplePlayer);
-    d->samplePlayer = sample;
-    RadioInterferenceSetNoiseRMS(d->interference, rms);
+    return RadioDSPSetNoiseSource(d, 0, pcm, frames);
+}
+bool RadioDSPHasReferenceSample(const RadioDSP *d) { return d && RadioTextureBankAvailableMask(d->textures) != 0; }
+bool RadioDSPSetNoiseSource(RadioDSP *d, uint32_t index, const float *pcm, uint64_t frames) {
+    if (!d || !RadioTextureBankSetSample(d->textures, index, pcm, frames)) return false;
+    d->reportedSource.store(RadioTextureBankCurrentSource(d->textures), std::memory_order_release);
     return true;
 }
-bool RadioDSPHasReferenceSample(const RadioDSP *d) { return d && d->samplePlayer; }
+uint32_t RadioDSPAvailableNoiseSources(const RadioDSP *d) {
+    return d ? RadioTextureBankAvailableMask(d->textures) : 0;
+}
+bool RadioDSPSetNoiseType(RadioDSP *d, uint32_t selection) {
+    if (!d) return false;
+    const uint32_t mask = RadioTextureBankAvailableMask(d->textures);
+    if (!mask || selection > RadioTextureRandomSelection
+        || (selection < RadioTextureSourceCount && !(mask & (1u << selection)))) return false;
+    d->selectedSource.store(selection, std::memory_order_release);
+    return true;
+}
+uint32_t RadioDSPCurrentNoiseSource(const RadioDSP *d) {
+    return d ? d->reportedSource.load(std::memory_order_acquire) : 0;
+}
+bool RadioDSPGetSourceState(const RadioDSP *d, RadioDSPSourceState *state) {
+    if (!d || !state) return false;
+    if (d->frozenTextureStateValid) { *state = d->frozenTextureState; return true; }
+    return RadioTextureBankGetState(d->textures, state);
+}
+bool RadioDSPRestoreSourceState(RadioDSP *d, const RadioDSPSourceState *state) {
+    if (!d || !RadioTextureBankRestoreState(d->textures, state)) return false;
+    d->frozenTextureStateValid = false;
+    d->selectedSource.store(state->selection, std::memory_order_release);
+    d->reportedSource.store(state->current, std::memory_order_release);
+    return true;
+}
 void RadioDSPSetSettings(RadioDSP *dsp, int32_t effect, int32_t background) {
     effect = std::clamp(effect, 0, 10);
     background = std::clamp(background, 0, effect);
@@ -202,6 +245,14 @@ void RadioDSPResetReception(RadioDSP *dsp, double remaining) {
 }
 int64_t RadioDSPRenderedSampleTime(const RadioDSP *dsp) { return dsp ? dsp->rendered.load(std::memory_order_acquire) : 0; }
 RadioDSPPhase RadioDSPCurrentPhase(const RadioDSP *dsp) { return dsp ? RadioDSPPhase(dsp->phase.load(std::memory_order_acquire)) : RadioDSPPhaseBypassed; }
+double RadioDSPNoiseAmount(const RadioDSP *dsp) {
+    if (!dsp) return 0;
+    const uint64_t transport = dsp->transportCommand.load(std::memory_order_acquire);
+    if ((transport & 1) == 0 || (dsp->settings.load(std::memory_order_acquire) & 255) == 0) return 0;
+    // Stop then Play before another render must not revive the previous meter.
+    if (dsp->noiseAmountTransport.load(std::memory_order_acquire) != transport) return 0;
+    return double(dsp->noiseAmount.load(std::memory_order_relaxed)) / double(noiseAmountScale);
+}
 uint64_t RadioDSPInterferenceCount(const RadioDSP *dsp) { return dsp ? dsp->eventCount.load(std::memory_order_acquire) : 0; }
 void RadioDSPSetSourceGate(RadioDSP *dsp, int64_t closeFrame) {
     if (dsp) dsp->sourceGateClose.store(closeFrame, std::memory_order_release);
@@ -233,6 +284,8 @@ bool RadioDSPProcess(RadioDSP *d, float *left, float *right, uint32_t frames, in
         if (right) std::fill(right, right + frames, 0);
         if (d->wasActive) d->clearHistory();
         d->wasActive = false;
+        d->noiseAmount.store(0, std::memory_order_relaxed);
+        d->noiseAmountTransport.store(transport, std::memory_order_release);
         d->phase.store(RadioDSPPhaseBypassed, std::memory_order_release);
         d->rendered.store(sampleTime + frames, std::memory_order_release);
         return true;
@@ -243,14 +296,20 @@ bool RadioDSPProcess(RadioDSP *d, float *left, float *right, uint32_t frames, in
         d->wasActive = true;
     }
     bool silent = true;
+    float noiseAmount = 0;
     RadioDSPPhase phase = RadioDSPPhaseBypassed;
-    if (!d->samplePlayer) RadioNoiseBeginBlock(d->noiseGenerator);
+    const bool usesTextures = RadioTextureBankAvailableMask(d->textures) != 0;
+    if (!usesTextures) RadioNoiseBeginBlock(d->noiseGenerator);
     for (uint32_t i = 0; i < frames; ++i) {
         float e = d->effect.tick();
         float in[2] = {clean(left[i]), d->channels == 2 ? clean(right[i]) : clean(left[i])};
         // Stable dry transport is exactly its declared delay, without filtering,
         // metering, generated noise or limiting.
         if (e == 0 && d->noiseEnvelope < 0.0000001f) {
+            if (d->frozenTextureStateValid) {
+                RadioTextureBankRestoreState(d->textures, &d->frozenTextureState);
+                d->frozenTextureStateValid = false;
+            }
             for (unsigned c = 0; c < d->channels; ++c) {
                 float dry = d->delayDry[c][d->cursor];
                 float wet = d->delayWet[c][d->cursor] * (1 + d->delayProtection[d->cursor] * (d->limiterGain - 1));
@@ -267,6 +326,7 @@ bool RadioDSPProcess(RadioDSP *d, float *left, float *right, uint32_t frames, in
                 d->interferencePhase = RadioInterferencePhaseIdle;
             }
             phase = RadioDSPPhaseBypassed;
+            noiseAmount = 0;
             ++d->activeFrames;
             continue;
         }
@@ -283,19 +343,29 @@ bool RadioDSPProcess(RadioDSP *d, float *left, float *right, uint32_t frames, in
             && (d->trackEnd <= 0 || d->trackEnd - d->activeFrames > int64_t(2 * d->rate));
         // Run the texture continuously: the quiet bed remains between events,
         // and seed/timing do not depend on callback size.
-        float texture = d->samplePlayer ? RadioSampleNextFrame(d->samplePlayer)
-                                       : RadioNoiseNextFrame(d->noiseGenerator).left;
+        float texture;
+        if (usesTextures) {
+            const auto frame = d->requestedEffect > 0 ? RadioTextureBankNextFrame(d->textures)
+                : RadioTextureBankNextFrameHoldingSelection(d->textures);
+            texture = frame.sample;
+            RadioInterferenceSetNoiseRMS(d->interference, frame.rms);
+        } else texture = RadioNoiseNextFrame(d->noiseGenerator).left;
         const float noiseReference = d->requestedBackground > 0
             ? (d->referenceRMS > 0 ? d->referenceRMS : silentIntroReferenceRMS)
             : (sourceAudible ? d->referenceRMS : 0);
         auto absorption = RadioInterferenceNextFrame(d->interference, d->requestedEffect, d->requestedBackground,
-            mayStart, texture, noiseReference);
+                                                     mayStart, texture, noiseReference);
         d->interferencePhase = absorption.phase;
         if (absorption.eventStarted) d->eventCount.fetch_add(1, std::memory_order_relaxed);
         float noise = absorption.noiseRatio * noiseReference;
         phase = e > 0 ? (absorption.phase != RadioInterferencePhaseIdle ? RadioDSPPhaseInterference : RadioDSPPhaseReceiving)
                       : RadioDSPPhaseBypassed;
         d->noiseEnvelope += d->smoothingAlpha * (noise - d->noiseEnvelope);
+        // The envelope already includes background and event ramps.
+        // Suppress it when there is no audible reference; do not meter PCM peaks
+        // or disturb recorded quiet gaps, normalization, transport or the mix.
+        noiseAmount = e > 0 && d->noiseEnvelope > 0.0000001f
+            ? std::clamp(absorption.noiseRatio / maximumNoiseRatio, 0.0f, 1.0f) : 0;
         float mix = e > 0 ? 1.0f : 0.0f;
         float wet[2] = {in[0], in[1]};
         if (mix > 0 || d->noiseEnvelope > 0.0000001f) {
@@ -323,6 +393,9 @@ bool RadioDSPProcess(RadioDSP *d, float *left, float *right, uint32_t frames, in
         d->cursor = (d->cursor + 1) % latency;
         ++d->activeFrames;
     }
+    d->noiseAmount.store(uint32_t(noiseAmount * float(noiseAmountScale)), std::memory_order_relaxed);
+    d->noiseAmountTransport.store(transport, std::memory_order_release);
+    d->reportedSource.store(RadioTextureBankCurrentSource(d->textures), std::memory_order_release);
     d->phase.store(phase, std::memory_order_release);
     d->rendered.store(sampleTime + frames, std::memory_order_release);
     return silent;

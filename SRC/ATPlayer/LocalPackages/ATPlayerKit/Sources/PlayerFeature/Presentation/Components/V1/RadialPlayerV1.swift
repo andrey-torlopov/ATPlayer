@@ -54,6 +54,10 @@ struct RadialPlayerV1: View {
                             .frame(width: side * 0.66, height: side * 0.66)
                     }
 
+                RadioDialNoise()
+                    .frame(width: side * 0.58, height: side * 0.58)
+                    .clipShape(Circle())
+
                 Circle()
                     .stroke(theme.inset, lineWidth: 3)
                     .frame(width: side * 0.61, height: side * 0.61)
@@ -111,7 +115,7 @@ struct RadialPlayerV1: View {
         .onChange(of: seekPreview) { _, preview in
             updateSeekFeedback(for: preview)
         }
-        .sensoryFeedback(.selection, trigger: seekFeedbackTrigger)
+        .modifier(RetroAwareSelectionFeedback(trigger: seekFeedbackTrigger))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L10n.text("Позиция воспроизведения"))
         .accessibilityValue(L10n.format("%@ из %@", PlaybackTimeV1.string(displayedTime), PlaybackTimeV1.string(duration)))

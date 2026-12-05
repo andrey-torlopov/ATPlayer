@@ -45,7 +45,12 @@ public final class AudioPlaybackState: ObservableObject {
     @Published public var isStarting = false
     @Published public var advancesTrackTime = false
     @Published public var radioPhase: RadioPhase = .bypassed
+    /// Actual rendered noise envelope normalized to 0...1, not the saved intensity.
+    /// Zero while paused, bypassed, or radio processing is unavailable.
+    @Published public var radioNoiseAmount: Double = 0
     @Published public var radioTemporarilyUnavailable = false
+    @Published public var radioCurrentNoiseType: RadioNoiseType = .classic
+    @Published public var radioUnavailableNoiseTypes: [RadioNoiseType] = []
     @Published public var currentTime: TimeInterval = 0
     @Published public var duration: TimeInterval = 0
     @Published public var visualizer: [CGFloat] = Array(repeating: 0, count: 72)

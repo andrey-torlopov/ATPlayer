@@ -1,0 +1,37 @@
+[
+  {
+    "reference": "07",
+    "source": "Source/Radio/07-Retro-radio-static.wav",
+    "bundledResource": "Reference07.wav",
+    "sha256": "e9d7118774d71f9d9d9dd7de872d2f7c393df67fc93eb291d5b290cf64d22d98",
+    "preparation": "Original WAV, unchanged. Runtime mono conversion and fixed full-recording RMS normalization; no silence removal."
+  },
+  {
+    "reference": "08",
+    "source": "Source/Radio/08-Retro-radio-static.wav",
+    "bundledResource": "Reference08.wav",
+    "sha256": "e03615b4caeb14a1f4638e87b7c1851d14a30b26e1f4cf09b758a8661eb026ac",
+    "preparation": "Original WAV, unchanged. Runtime mono conversion and fixed full-recording RMS normalization; no silence removal."
+  },
+  {
+    "reference": "09",
+    "source": "Source/Radio/09-Rattling-ringing-noise.wav",
+    "bundledResource": "Reference09.wav",
+    "sha256": "943c244ab2bf3e3ba509e487047c3237579e64963b02426d0176c5a5973f525b",
+    "preparation": "Original WAV, unchanged. Runtime mono conversion and fixed full-recording RMS normalization; no silence removal."
+  },
+  {
+    "reference": "10",
+    "source": "Source/Radio/10-Retro-radio-static-long.wav",
+    "bundledResource": "Reference10.wav",
+    "sha256": "428cd7e058ad4c005ebe5bf127597d58c3a1a70645e3fd982c6a9145104f1c99",
+    "preparation": "Original WAV, unchanged. Runtime mono conversion and fixed full-recording RMS normalization; no silence removal."
+  },
+  {
+    "reference": "11",
+    "source": "Source/Radio/11-Petering-static-noise.wav",
+    "bundledResource": "Reference11.wav",
+    "sha256": "59bdfd3061ab87bb953e3cad9491a99623b7a9021aa0656b70622a8dc666898c",
+    "preparation": "Original WAV, unchanged. Runtime mono conversion and fixed full-recording RMS normalization; no silence removal."
+  }
+]

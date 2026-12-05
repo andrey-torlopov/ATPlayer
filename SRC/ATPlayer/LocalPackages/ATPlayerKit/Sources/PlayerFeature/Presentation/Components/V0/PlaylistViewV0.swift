@@ -49,6 +49,7 @@ struct PlaylistPanelViewV0: View {
             }
         }
         .themedPanelV0()
+        .tracksPlayerPresentation(showNewSectionAlert)
         .alert(L10n.text("Новый плейлист"), isPresented: $showNewSectionAlert) {
             TextField(L10n.text("Название"), text: $newSectionName)
             Button(L10n.text("Создать")) {
@@ -84,6 +85,7 @@ private struct SectionViewV0: View {
     var body: some View {
         let _ = locale
         sectionHeader
+            .tracksPlayerPresentation(showDeleteConfirmation || showRenameAlert)
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 4, trailing: 0))
             .alert(L10n.format("Удалить плейлист «%@»?", section.name), isPresented: $showDeleteConfirmation) {

@@ -11,7 +11,8 @@ let package = Package(
         .library(name: "AppLocalization", targets: ["AppLocalization"])
     ],
     dependencies: [
-        .package(path: "../RadioNoiseKit")
+        .package(path: "../RadioNoiseKit"),
+        .package(path: "../RetroInterferenceKit")
     ],
     targets: [
         .target(name: "AppLocalization", resources: [.process("Resources")]),
@@ -27,14 +28,18 @@ let package = Package(
             "AppLocalization", "LibraryDomain", "PlaybackDomain", "PlaybackActivity", "FolderDomain", "RadioDSP",
             .product(name: "RadioNoiseAssets", package: "RadioNoiseKit")
         ]),
-        .target(name: "PlayerFeature", dependencies: ["AppLocalization", "LibraryDomain", "PlaybackDomain", "FolderDomain"],
+        .target(name: "PlayerFeature", dependencies: ["AppLocalization", "LibraryDomain", "PlaybackDomain", "FolderDomain",
+            .product(name: "RetroInterferenceCore", package: "RetroInterferenceKit"),
+            .product(name: "RetroInterferenceMotion", package: "RetroInterferenceKit"),
+            .product(name: "RetroInterferenceVisual", package: "RetroInterferenceKit")],
                 resources: [.process("Resources")]),
         .target(name: "PlayerApplication", dependencies: ["AppLocalization", "PlayerFeature", "FolderFeature", "FolderDomain", "PlayerInfrastructure", "PlaybackDomain"]),
         .target(name: "LegacyPlaylistFixture", path: "Tests/LegacyPlaylistFixture"),
         .testTarget(name: "AppLocalizationTests", dependencies: ["AppLocalization"]),
         .testTarget(name: "PlaybackActivityTests", dependencies: ["PlaybackActivity"]),
         .testTarget(name: "PlayerInfrastructureTests", dependencies: ["PlayerInfrastructure", "PlayerFeature", "LibraryDomain", "FolderDomain", "LegacyPlaylistFixture", "RadioDSP"], resources: [.copy("Fixtures")]),
-        .testTarget(name: "PlayerFeatureTests", dependencies: ["PlayerFeature", "PlaybackDomain", "LibraryDomain", "FolderDomain"]),
+        .testTarget(name: "PlayerFeatureTests", dependencies: ["PlayerFeature", "PlaybackDomain", "LibraryDomain", "FolderDomain",
+            .product(name: "RetroInterferenceCore", package: "RetroInterferenceKit")]),
         .testTarget(name: "FolderFeatureTests", dependencies: ["FolderFeature", "FolderDomain"])
     ],
     swiftLanguageModes: [.v5],

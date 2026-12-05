@@ -124,7 +124,8 @@ void RadioInterferenceReset(RadioInterferenceGenerator *g, uint64_t seed) {
     g->random.state = seed;
     g->intensity = g->target = g->intensityStep = 0; g->rampRemaining = 0;
     g->background = g->backgroundTarget = g->backgroundStep = 0; g->backgroundRampRemaining = 0;
-    g->noisePower = 0.0016f; g->musicReference = 0; g->zeroSettled = true; g->cancel();
+    g->noisePower = 0.0016f; g->musicReference = 0; g->zeroSettled = true;
+    g->cancel();
 }
 void RadioInterferenceCancel(RadioInterferenceGenerator *g) {
     if (!g) return;

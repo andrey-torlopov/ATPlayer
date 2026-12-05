@@ -2,6 +2,17 @@
 
 *[Русский](../ru/releases.md)*
 
+## 1.6.0 — December 5, 2026
+
+**Status: local preparation.** App and widget versions have been updated to **1.6.0**, build **8**. No build or tests were run during this preparation; no archive was created or uploaded to App Store Connect.
+
+### What's new
+
+- Fixed pause-state updates in Live Activity and improved playback resuming through AirPods.
+- Added new radio noise styles, random cycling, and retro visual effects.
+
+The changes were checked against the code. Verification of this version on a physical device with AirPods remains a separate step. Earlier entries below preserve historical release records; their statuses refer to the stated dates.
+
 ## 1.5.0 — November 14, 2026
 
 **Status: Waiting for Review.** Version **1.5.0**, build **7**, was submitted to App Review on **November 14, 2026, around 22:19 Moscow time**. App Store Connect showed **1 Item Submitted** and **1.5.0 Waiting for Review**. [View the submission](https://appstoreconnect.apple.com/apps/6829444190/distribution/reviewsubmissions/details/0ee7de22-7e33-4ca0-b67f-18220a22b53f) (account access required).

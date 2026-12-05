@@ -24,6 +24,11 @@ final class AmbientGlowRenderer: NSObject, MTKViewDelegate {
     private var lastSpectrumFrameTime: CFTimeInterval?
     private var isAvailableForDrawing = false
     private var hasFailed = false
+    private var snapshotTexture: MTLTexture?
+    private var cachedSnapshot: CGImage?
+    private var snapshotTime: CFTimeInterval = 0
+    private var snapshotPending = false
+    private var snapshotGeneration: UInt64 = 0
 
     var acceptsSpectrum: Bool {
         !hasFailed && animationRequested && isAvailableForDrawing
@@ -69,6 +74,7 @@ final class AmbientGlowRenderer: NSObject, MTKViewDelegate {
                    isLight: Bool, preferredFPS: Int) {
         guard !hasFailed else { return }
         let themeChanged = self.isLight != isLight || self.view == nil
+        if themeChanged { releaseSnapshot() }
         self.view = view
         self.isLight = isLight
         self.isSceneActive = isSceneActive
@@ -92,6 +98,7 @@ final class AmbientGlowRenderer: NSObject, MTKViewDelegate {
         let isAvailable = view.window != nil && isSceneActive
         let availabilityChanged = isAvailableForDrawing != isAvailable
         isAvailableForDrawing = isAvailable
+        if !isAvailable { releaseSnapshot() }
         let shouldAnimate = animationRequested && isAvailable
         let wasAnimating = animationStartedAt != nil
         if shouldAnimate != wasAnimating {
@@ -113,7 +120,92 @@ final class AmbientGlowRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Capture the same shader into CPU-readable storage. No blocking GPU wait on the UI actor.
+    /// A nil initial image leaves the retro overlay hidden until the asynchronous readback completes.
+    func snapshotImage(in view: MTKView) -> CGImage? {
+        guard !hasFailed, isSceneActive, view.window != nil,
+              view.drawableSize.width.isFinite, view.drawableSize.height.isFinite,
+              view.drawableSize.width > 0, view.drawableSize.height > 0 else { return nil }
+        let width = min(4096, max(1, Int(view.drawableSize.width)))
+        let height = min(4096, max(1, Int(view.drawableSize.height)))
+        if snapshotTexture?.width != width || snapshotTexture?.height != height {
+            snapshotGeneration &+= 1
+            cachedSnapshot = nil
+            snapshotTexture = nil
+            snapshotPending = false
+        }
+        let now = CACurrentMediaTime()
+        guard !snapshotPending, cachedSnapshot == nil || now - snapshotTime >= 0.45 else { return cachedSnapshot }
+        if snapshotTexture == nil {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                width: width, height: height, mipmapped: false)
+            descriptor.storageMode = .shared
+            descriptor.usage = [.renderTarget]
+            snapshotTexture = commandQueue.device.makeTexture(descriptor: descriptor)
+        }
+        guard let texture = snapshotTexture,
+              let command = commandQueue.makeCommandBuffer() else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        let time = accumulatedTime + (animationStartedAt.map { now - $0 } ?? 0)
+        var uniforms = Uniforms(
+            parameters: SIMD4<Float>(Float(time), Float(width), Float(height), isLight ? 1 : 0),
+            spectrumParameters: SIMD4<Float>(spectrum.levels.max() ?? 0, 0, 0, 0))
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        spectrum.levels.withUnsafeBufferPointer { buffer in
+            if let address = buffer.baseAddress {
+                encoder.setFragmentBytes(address, length: buffer.count * MemoryLayout<Float>.stride, index: 1)
+            }
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        snapshotPending = true
+        let generation = snapshotGeneration
+        command.addCompletedHandler { [weak self] completed in
+            var image: CGImage?
+            if completed.status == .completed {
+                let bytesPerRow = width * 4
+                var pixels = Data(count: bytesPerRow * height)
+                pixels.withUnsafeMutableBytes { bytes in
+                    if let base = bytes.baseAddress {
+                        texture.getBytes(base, bytesPerRow: bytesPerRow,
+                            from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+                    }
+                }
+                if let provider = CGDataProvider(data: pixels as CFData),
+                   let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) {
+                    image = CGImage(width: width, height: height, bitsPerComponent: 8,
+                        bitsPerPixel: 32, bytesPerRow: bytesPerRow, space: colorSpace,
+                        bitmapInfo: CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)),
+                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+                }
+            }
+            let result = image
+            Task { @MainActor [weak self] in
+                guard let self, self.snapshotGeneration == generation else { return }
+                self.snapshotPending = false
+                self.cachedSnapshot = result
+                self.snapshotTime = now
+            }
+        }
+        command.commit()
+        return cachedSnapshot
+    }
+
+    func releaseSnapshot() {
+        snapshotGeneration &+= 1
+        snapshotTexture = nil
+        cachedSnapshot = nil
+        snapshotPending = false
+        snapshotTime = 0
+    }
+
     func stop() {
+        releaseSnapshot()
         animationRequested = false
         freezeTime()
         resetSpectrum()

@@ -6,6 +6,7 @@ import SwiftUI
 struct RadioSettingsView: View {
     @Environment(\.locale) private var locale
     @ObservedObject private var viewModel: ATPlayerViewModel
+    @ObservedObject private var retro: RetroEffectsController
     @ObservedObject private var playbackState: AudioPlaybackState
     private let primary: Color
     private let secondary: Color
@@ -14,6 +15,7 @@ struct RadioSettingsView: View {
     init(viewModel: ATPlayerViewModel, primary: Color, secondary: Color,
          accent: Color) {
         self.viewModel = viewModel
+        self.retro = viewModel.retroEffects
         self.playbackState = viewModel.playbackState
         self.primary = primary
         self.secondary = secondary
@@ -27,6 +29,8 @@ struct RadioSettingsView: View {
                 .font(.title3.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("radio-settings-heading")
+
+            noiseTypeControl
 
             intensityControl(
                 title: L10n.text("Радио эффект"),
@@ -43,6 +47,27 @@ struct RadioSettingsView: View {
                 identifier: "radio-background-intensity",
                 setValue: viewModel.setRadioBackgroundIntensity
             )
+            Divider()
+            Toggle(L10n.text("Визуальные помехи"), isOn: Binding(
+                get: { retro.visualEnabled }, set: retro.setVisualEnabled))
+                .accessibilityIdentifier("retro-visual-interference")
+            Text(L10n.text("Слегка постучите по корпусу телефона, чтобы настроить изображение"))
+                .font(.footnote)
+                .foregroundStyle(secondary)
+
+            if retro.motionUnavailable {
+                Label(L10n.text("Датчик движения временно недоступен"), systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(secondary)
+            }
+            if retro.visualUnavailable {
+                Label(L10n.text("Визуальные помехи временно недоступны"), systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(secondary)
+            }
+            if !playbackState.radioUnavailableNoiseTypes.isEmpty {
+                Text(L10n.text("Некоторые варианты помех недоступны") + ": " +
+                    playbackState.radioUnavailableNoiseTypes.map { L10n.text($0.titleKey) }.joined(separator: ", "))
+                    .font(.footnote).foregroundStyle(secondary)
+            }
 
             if playbackState.radioTemporarilyUnavailable {
                 Label(L10n.text("Эффект временно недоступен"), systemImage: "exclamationmark.triangle")
@@ -54,6 +79,36 @@ struct RadioSettingsView: View {
         }
         .foregroundStyle(primary)
         .tint(accent)
+    }
+
+    private var noiseTypeControl: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.text("Тип помех")).font(.headline)
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(RadioNoiseType.allCases, id: \.rawValue) { type in
+                        Button { viewModel.setRadioNoiseType(type) } label: {
+                            Text(L10n.text(type.titleKey))
+                                .font(.subheadline)
+                                .padding(.horizontal, 12).padding(.vertical, 10)
+                                .background(viewModel.radioSettings.noiseType == type ? accent.opacity(0.2) : secondary.opacity(0.1), in: Capsule())
+                                .overlay(Capsule().strokeBorder(viewModel.radioSettings.noiseType == type ? accent : .clear))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(playbackState.radioUnavailableNoiseTypes.contains(type)
+                            || (type == .random && RadioNoiseType.sources.allSatisfy { playbackState.radioUnavailableNoiseTypes.contains($0) }))
+                        .accessibilityAddTraits(viewModel.radioSettings.noiseType == type ? .isSelected : [])
+                        .accessibilityIdentifier("radio-noise-type-" + type.rawValue)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            if viewModel.radioSettings.noiseType == .random {
+                Text(L10n.text("Сейчас") + ": " + L10n.text(playbackState.radioCurrentNoiseType.titleKey))
+                    .font(.footnote).foregroundStyle(secondary)
+                    .accessibilityIdentifier("radio-current-noise-type")
+            }
+        }
     }
 
     private func intensityControl(

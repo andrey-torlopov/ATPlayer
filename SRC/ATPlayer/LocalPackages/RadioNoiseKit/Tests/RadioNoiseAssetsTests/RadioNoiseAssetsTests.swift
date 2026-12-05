@@ -74,3 +74,30 @@ final class RadioNoiseAssetsTests: XCTestCase {
         }
     }
 }
+
+extension RadioNoiseAssetsTests {
+    func testAllAdditionalReferencesAreBundledFiniteAndKeepOriginalDuration() throws {
+        let durationByReference: [(RadioNoiseReference, Double)] = [
+            (.reference07, 1067908.0 / 48000),
+            (.reference08, 708045.0 / 48000),
+            (.reference09, 513694.0 / 48000),
+            (.reference10, 2075921.0 / 48000),
+            (.reference11, 799474.0 / 48000)
+        ]
+        for (reference, duration) in durationByReference {
+            let sample = try RadioNoiseAssets.loadReference(reference, sampleRate: 8_000)
+            XCTAssertEqual(Double(sample.samples.count) / sample.sampleRate, duration, accuracy: 0.002)
+            XCTAssertTrue(sample.samples.allSatisfy(\.isFinite))
+            XCTAssertGreaterThan(sample.rms, 0)
+            XCTAssertLessThanOrEqual(sample.rms, 0.030001)
+            XCTAssertLessThanOrEqual(sample.samples.map(abs).max() ?? 1, 0.950001)
+        }
+    }
+
+    func testClassicCatalogEntryPreservesPreviouslyAcceptedPreparationExactly() throws {
+        let original = try RadioNoiseAssets.loadReference12(sampleRate: 8_000, balanced: true)
+        let catalog = try RadioNoiseAssets.loadReference(.reference12, sampleRate: 8_000)
+        XCTAssertEqual(original.samples, catalog.samples)
+        XCTAssertEqual(original.rms, catalog.rms)
+    }
+}

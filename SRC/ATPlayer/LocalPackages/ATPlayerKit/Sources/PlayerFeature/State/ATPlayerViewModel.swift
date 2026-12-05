@@ -26,6 +26,7 @@ public final class ATPlayerViewModel: ObservableObject {
     @Published private(set) var playbackMode: PlaybackMode = .off
     @Published var radioSettings = RadioSettings()
     let radioPreferences: RadioPreferences
+    let retroEffects: RetroEffectsController
 
     let supportedTypes: [UTType] = SupportedAudioFormats.fileExtensions.sorted()
         .compactMap { UTType(filenameExtension: $0) } + [.folder]
@@ -42,6 +43,7 @@ public final class ATPlayerViewModel: ObservableObject {
     private var playbackStatusCancellable: AnyCancellable?
     private var presentationUpdateScheduled = false
     private var playbackErrorCancellable: AnyCancellable?
+    private var radioAvailabilityCancellable: AnyCancellable?
     private var playbackRequestID = UUID()
     private var pendingPlaybackRequestID: UUID?
     private var activeResourceRequestID: UUID?
@@ -124,6 +126,7 @@ public final class ATPlayerViewModel: ObservableObject {
         self.folderAccess = folderAccess
         self.defaults = defaults
         self.radioPreferences = RadioPreferences(defaults: defaults)
+        self.retroEffects = RetroEffectsController(defaults: defaults)
         self.storageService = storage
         self.playbackService = audio
         self.activityService = activity
@@ -182,6 +185,19 @@ public final class ATPlayerViewModel: ObservableObject {
                 guard let self, self.outputStartRequestID == nil else { return }
                 self.importError = message
             }
+        radioAvailabilityCancellable = playbackState.$radioUnavailableNoiseTypes
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                // @Published emits before assignment. Read the committed state,
+                // and avoid re-entering the audio service from its publication.
+                let unavailable = self.playbackState.radioUnavailableNoiseTypes
+                guard unavailable.contains(self.radioSettings.noiseType) else { return }
+                let current = self.playbackState.radioCurrentNoiseType
+                guard !unavailable.contains(current) else { return }
+                self.setRadioNoiseType(current)
+            }
         reloadSections()
     }
 
@@ -191,7 +207,8 @@ public final class ATPlayerViewModel: ObservableObject {
         radioPreparationTask?.cancel()
         // Avoid isolated-deinit backdeployment on iOS 26.0–26.3. Capture resources,
         // never self, while still releasing audio and its grants on the UI actor.
-        let cleanup: @MainActor @Sendable () -> Void = { [playbackService, activeLease, folderAccess, mediaAccess, activeScopedURL, radioPending] in
+        let cleanup: @MainActor @Sendable () -> Void = { [playbackService, activeLease, folderAccess, mediaAccess, activeScopedURL, radioPending, retroEffects] in
+            retroEffects.stop()
             playbackService.onTrackStarted = nil
             playbackService.onTrackReleased = nil
             playbackService.onExternalTransportCancellation = nil
@@ -214,6 +231,7 @@ public final class ATPlayerViewModel: ObservableObject {
     }
 
     public func shutdown() {
+        retroEffects.stop()
         cancelImport()
         resetPlayback()
         nowPlayingService.handleCommand = nil

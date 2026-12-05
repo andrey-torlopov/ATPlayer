@@ -29,6 +29,7 @@ DerivedData/
 *.flac
 *.wav
 !SRC/ATPlayer/LocalPackages/RadioNoiseKit/Sources/RadioNoiseAssets/Resources/Uniden12.mono.wav
+!SRC/ATPlayer/LocalPackages/RadioNoiseKit/Sources/RadioNoiseAssets/Resources/Reference*.wav
 *.wave
 *.aif
 *.aiff

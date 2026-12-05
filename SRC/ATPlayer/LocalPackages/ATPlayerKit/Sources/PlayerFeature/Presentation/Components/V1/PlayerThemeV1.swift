@@ -85,7 +85,7 @@ extension View {
     }
 
     func playerButtonFeedbackV1(trigger: Bool) -> some View {
-        sensoryFeedback(.impact(weight: .light, intensity: 0.45), trigger: trigger)
+        modifier(RetroAwareImpactFeedback(trigger: trigger))
     }
 }
 

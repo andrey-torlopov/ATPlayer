@@ -65,8 +65,13 @@ final class RadioPreferencesTests: XCTestCase {
         let settings = RadioSettings(effectIntensity: 3)
         let data = try JSONEncoder().encode(settings)
         XCTAssertEqual(try JSONDecoder().decode(RadioSettings.self, from: data), settings)
-        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Int])
-        XCTAssertEqual(payload, ["effectIntensity": 3, "backgroundIntensity": 3])
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(payload["effectIntensity"] as? Int, 3)
+        XCTAssertEqual(payload["backgroundIntensity"] as? Int, 3)
+        XCTAssertEqual(payload["noiseType"] as? String, RadioNoiseType.classic.rawValue)
+        XCTAssertNil(payload["frequencySearchEnabled"])
+        XCTAssertNil(payload["profileID"])
+        XCTAssertNil(payload["transitionIntensity"])
     }
 
     func testBackgroundRaisesMaximumAndBothLevelsClamp() throws {
@@ -90,6 +95,56 @@ final class RadioPreferencesTests: XCTestCase {
             fixture.preferences.save(settings)
             XCTAssertEqual(reopened.load(), settings)
         }
+    }
+
+    func testAllSourcesAndRandomPersistWithoutLosingLevels() throws {
+        let fixture = try PreferencesFixture()
+        defer { fixture.cleanup() }
+        for type in RadioNoiseType.allCases {
+            let settings = RadioSettings(effectIntensity: 7, backgroundIntensity: 3, noiseType: type)
+            fixture.preferences.save(settings)
+            XCTAssertEqual(RadioPreferences(defaults: fixture.defaults).load(), settings)
+        }
+    }
+
+    func testUnknownSourceFallsBackWithoutRevivingLegacyProfile() throws {
+        let fixture = try PreferencesFixture()
+        defer { fixture.cleanup() }
+        fixture.defaults.set("removed-source", forKey: RadioPreferences.noiseTypeKey)
+        fixture.defaults.set("fmAnalog.v1", forKey: RadioPreferences.legacyProfileIDKey)
+        fixture.defaults.set(6, forKey: RadioPreferences.effectIntensityKey)
+        XCTAssertEqual(fixture.preferences.load(), RadioSettings(effectIntensity: 6))
+    }
+
+    func testVisualChoiceIsIndependentAndStrictlyBoolean() throws {
+        let fixture = try PreferencesFixture()
+        defer { fixture.cleanup() }
+        XCTAssertFalse(fixture.preferences.visualInterferenceEnabled)
+        fixture.preferences.saveVisualInterferenceEnabled(true)
+        XCTAssertTrue(RadioPreferences(defaults: fixture.defaults).visualInterferenceEnabled)
+        XCTAssertTrue(fixture.preferences.load().isBypassed)
+        for invalid in ["true", 1, 0.5] as [Any] {
+            fixture.defaults.set(invalid, forKey: RadioPreferences.visualInterferenceKey)
+            XCTAssertFalse(fixture.preferences.visualInterferenceEnabled)
+        }
+    }
+
+    func testRemovedSignalSearchFlagIsDiscardedWithoutChangingRadioOrVisualChoices() throws {
+        let fixture = try PreferencesFixture()
+        defer { fixture.cleanup() }
+        let removedKey = "atplayer.retro.v1.frequencySearchEnabled"
+        let settings = RadioSettings(effectIntensity: 7, backgroundIntensity: 2, noiseType: .random)
+        fixture.preferences.save(settings)
+        fixture.preferences.saveVisualInterferenceEnabled(true)
+        for savedValue in [true, false, "true", 1] as [Any] {
+            fixture.defaults.set(savedValue, forKey: removedKey)
+            XCTAssertEqual(fixture.preferences.load(), settings)
+            XCTAssertNil(fixture.defaults.object(forKey: removedKey), "Removed search must not survive migration")
+            XCTAssertTrue(fixture.preferences.visualInterferenceEnabled)
+        }
+        fixture.defaults.set(true, forKey: removedKey)
+        fixture.preferences.save(settings)
+        XCTAssertNil(fixture.defaults.object(forKey: removedKey))
     }
 
     func testEffectHasAnExactFunctionalZero() {

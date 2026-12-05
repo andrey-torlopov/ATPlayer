@@ -25,7 +25,71 @@ public enum RadioNoiseAssetError: LocalizedError {
     }
 }
 
+/// Portable reference identity; the app owns localized names and persisted selection.
+public enum RadioNoiseReference: Int, CaseIterable, Sendable {
+    case reference12 = 0, reference07, reference08, reference09, reference10, reference11
+
+    var resourceName: String {
+        switch self {
+        case .reference12: "Uniden12.mono"
+        case .reference07: "Reference07"
+        case .reference08: "Reference08"
+        case .reference09: "Reference09"
+        case .reference10: "Reference10"
+        case .reference11: "Reference11"
+        }
+    }
+}
+
 public enum RadioNoiseAssets {
+    /// All preparation is offline. New references preserve duration, pauses and
+    /// crest shape; only a fixed gain is applied, unlike the accepted balanced 12.
+    public static func loadReference(_ reference: RadioNoiseReference,
+                                     sampleRate: Double) throws -> RadioNoiseSample {
+        if reference == .reference12 {
+            return try loadReference12(sampleRate: sampleRate, balanced: true)
+        }
+        guard sampleRate.isFinite, (8_000...384_000).contains(sampleRate) else {
+            throw RadioNoiseAssetError.invalidSampleRate
+        }
+        guard let url = Bundle.module.url(forResource: reference.resourceName, withExtension: "wav") else {
+            throw RadioNoiseAssetError.missingReference
+        }
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        guard (1...2).contains(file.processingFormat.channelCount), file.length >= 8,
+              file.length <= Int64(UInt32.max),
+              let source = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                            frameCapacity: AVAudioFrameCount(file.length)),
+              let chunk = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_384),
+              let destination = source.floatChannelData else { throw RadioNoiseAssetError.invalidReference }
+        while source.frameLength < source.frameCapacity {
+            let remaining = source.frameCapacity - source.frameLength
+            try file.read(into: chunk, frameCount: min(chunk.frameCapacity, remaining))
+            guard chunk.frameLength > 0, let input = chunk.floatChannelData else {
+                throw RadioNoiseAssetError.invalidReference
+            }
+            for channel in 0..<Int(source.format.channelCount) {
+                destination[channel].advanced(by: Int(source.frameLength))
+                    .update(from: input[channel], count: Int(chunk.frameLength))
+            }
+            source.frameLength += chunk.frameLength
+        }
+        var samples = try converted(source, sampleRate: sampleRate)
+        guard samples.count >= 8 else { throw RadioNoiseAssetError.invalidReference }
+        var power = 0.0
+        var peak: Float = 0
+        for sample in samples {
+            guard sample.isFinite else { throw RadioNoiseAssetError.invalidReference }
+            power += Double(sample) * Double(sample)
+            peak = max(peak, abs(sample))
+        }
+        let rawRMS = Float(sqrt(power / Double(samples.count)))
+        guard rawRMS.isFinite, rawRMS > 0, peak > 0 else { throw RadioNoiseAssetError.invalidReference }
+        let gain = min(0.03 / rawRMS, 0.95 / peak)
+        for index in samples.indices { samples[index] *= gain }
+        return RadioNoiseSample(samples: samples, sampleRate: sampleRate, rms: rawRMS * gain)
+    }
+
     /// File I/O, decoding, conversion and allocation occur here. Call only while
     /// creating the audio graph, never from an audio render callback.
     public static func loadReference12(sampleRate: Double, balanced: Bool = false) throws -> RadioNoiseSample {
