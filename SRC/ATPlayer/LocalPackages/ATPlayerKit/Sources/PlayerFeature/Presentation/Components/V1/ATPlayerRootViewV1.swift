@@ -71,10 +71,15 @@ struct ATPlayerRootViewV1: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(theme.background.ignoresSafeArea())
+                .background {
+                    if normalVisible { theme.background.ignoresSafeArea() }
                 }
-                // Paint safe areas outside the nested snapshot host too.
-                .background(theme.background.ignoresSafeArea())
+                }
+                // In ambient mode the hosted Metal scene itself must reach the screen edges.
+                .ignoresSafeArea(.container, edges: normalVisible ? [] : .all)
+                .background {
+                    if normalVisible { theme.background.ignoresSafeArea() }
+                }
                 .onAppear { isRootVisible = true }
                 .onDisappear { isRootVisible = false }
                 .toolbar(.hidden, for: .navigationBar)

@@ -44,7 +44,8 @@ public struct TapDetector: Sendable {
                 impulseReachedThreshold = false
                 isArmed = false
                 quietSince = sample.timestamp
-                if accepted { cooldownUntil = sample.timestamp + 0.30 }
+                // Allow a deliberate second knock while rejecting immediate mechanical rebound.
+                if accepted { cooldownUntil = sample.timestamp + 0.18 }
                 return accepted
             }
             return false

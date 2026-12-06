@@ -2,6 +2,19 @@ import XCTest
 @testable import RetroInterferenceVisual
 
 final class RetroVisualPolicyTests: XCTestCase {
+    func testSlowStageAdvancesTheRollAndGrainClockAtHalfRateAcrossFrameRates() {
+        var parameters = RetroVisualParameters(intensity: 0.8, seed: 1)
+        for fps in [15.0, 30.0] {
+            let frame = 1 / fps
+            parameters.animationRate = 1
+            XCTAssertEqual(parameters.animationDelta(for: frame), frame)
+            parameters.animationRate = 0.5
+            XCTAssertEqual(parameters.animationDelta(for: frame), frame / 2)
+            parameters.animationRate = 0
+            XCTAssertEqual(parameters.animationDelta(for: frame), 0)
+        }
+    }
+
     func testMinimumReleasesSnapshotSurfaceWithoutChangingEnabledPreference() {
         var configuration = RetroSnapshotConfiguration(
             isEnabled: true, isActive: true,

@@ -49,4 +49,16 @@ final class RetroNoisePolicyTests: XCTestCase {
         XCTAssertEqual(RetroNoisePolicy(intensity: 2, isActive: true).renderIntensity, 1)
         XCTAssertEqual(RetroNoisePolicy(intensity: 0.4, isActive: true, preferredFPS: -1).boundedFPS, 1)
     }
+
+    func testDialBoostsQuietRadioWithoutLiftingSilenceOrStaticAccessibilityCap() {
+        let quiet = RetroNoisePolicy(intensity: 0.2, isActive: true)
+        XCTAssertGreaterThan(quiet.dialIntensity, quiet.normalizedIntensity)
+        XCTAssertEqual(RetroNoisePolicy(intensity: 0, isActive: true).dialIntensity, 0)
+        XCTAssertEqual(RetroNoisePolicy(intensity: 1, isActive: true).dialIntensity, 1)
+        for staticMode in [RetroNoisePolicy(intensity: 1, isActive: true, reduceMotion: true),
+                           RetroNoisePolicy(intensity: 1, isActive: true, dimFlashingLights: true)] {
+            XCTAssertEqual(staticMode.dialIntensity, RetroNoisePolicy.maximumStaticIntensity)
+            XCTAssertFalse(staticMode.shouldAnimate)
+        }
+    }
 }

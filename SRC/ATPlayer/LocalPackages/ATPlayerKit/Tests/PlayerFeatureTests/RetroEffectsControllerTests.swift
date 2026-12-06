@@ -43,7 +43,8 @@ final class RetroEffectsControllerTests: XCTestCase {
         let intensity = fixture.controller.visualIntensity
         fixture.emit(acceleration: 0.4)
         fixture.emit(acceleration: 0)
-        XCTAssertEqual(fixture.controller.visualIntensity, intensity - 0.15, accuracy: 0.000_001)
+        XCTAssertEqual(fixture.controller.visualIntensity, intensity)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0.5)
         XCTAssertTrue(fixture.motion.isRunning)
         XCTAssertEqual(fixture.motion.startCalls, 1)
     }
@@ -56,6 +57,8 @@ final class RetroEffectsControllerTests: XCTestCase {
         fixture.quietFrames(40)
         let intensity = fixture.controller.visualIntensity
         let seed = fixture.controller.visualSeed
+        fixture.emitTap()
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0.5)
         fixture.setActivity(playing: true, active: false)
         XCTAssertFalse(fixture.motion.isRunning)
         fixture.clock.time += 100
@@ -69,8 +72,12 @@ final class RetroEffectsControllerTests: XCTestCase {
         fixture.motion.failLate(fromStart: 0)
         XCTAssertEqual(fixture.controller.visualSeed, seed)
         XCTAssertEqual(fixture.controller.visualIntensity, intensity)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0.5)
         XCTAssertFalse(fixture.controller.motionUnavailable)
         XCTAssertEqual(fixture.motion.startCalls, 2)
+        fixture.emitTap()
+        XCTAssertFalse(fixture.controller.hasVisibleVisualInterference)
+        XCTAssertFalse(fixture.motion.isRunning)
     }
 
     func testPolicySuspensionPreservesIntensityAndDiscardsAnUnfinishedTap() throws {
@@ -86,12 +93,12 @@ final class RetroEffectsControllerTests: XCTestCase {
         fixture.clock.time += 0.01
         fixture.setActivity(playing: false)
         fixture.emit(acceleration: 0)
-        XCTAssertEqual(fixture.controller.visualIntensity, intensity,
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 1,
                        "A pre-suspension impulse cannot finish in the resumed stream")
         fixture.quietFrames(20)
-        fixture.emit(acceleration: 0.4)
-        fixture.emit(acceleration: 0)
-        XCTAssertEqual(fixture.controller.visualIntensity, intensity - 0.15, accuracy: 0.000_001)
+        fixture.emitTap()
+        XCTAssertEqual(fixture.controller.visualIntensity, intensity)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0.5)
     }
 
     func testMotionSamplesAndAcceptedTapsNeverChangePersistedSettings() throws {
@@ -102,13 +109,13 @@ final class RetroEffectsControllerTests: XCTestCase {
         fixture.controller.setVisualEnabled(true)
         fixture.setActivity(playing: true)
         let before = fixture.defaults.persistentDomain(forName: fixture.suiteName) ?? [:]
-        let intensity = fixture.controller.visualIntensity
         fixture.quietFrames(40)
-        fixture.emit(acceleration: 0.4)
-        fixture.emit(acceleration: 0)
+        fixture.emitTap()
+        fixture.quietFrames(21)
+        fixture.emitTap()
         let after = fixture.defaults.persistentDomain(forName: fixture.suiteName) ?? [:]
         XCTAssertTrue(NSDictionary(dictionary: before).isEqual(to: after))
-        XCTAssertEqual(fixture.controller.visualIntensity, intensity - 0.15, accuracy: 0.000_001)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0)
     }
 
     func testMotionErrorCompletesVisualAttemptAndDoesNotRetryUntilNewEnable() throws {
@@ -158,17 +165,24 @@ final class RetroEffectsControllerTests: XCTestCase {
         }
     }
 
-    func testTunedVisualEffectStopsItsStreamAndStaysOffAcrossSceneResume() throws {
+    func testTwoCloseTapsSlowThenStopTheVisualEffectAcrossSceneResume() throws {
         let fixture = try RetroFixture()
         defer { fixture.cleanup() }
         fixture.controller.setVisualEnabled(true)
         fixture.setActivity(playing: false)
         let seed = fixture.controller.visualSeed
-        for _ in 0..<8 {
-            fixture.quietFrames(40)
-            fixture.emit(acceleration: 0.4)
-            fixture.emit(acceleration: 0)
-        }
+        let intensity = fixture.controller.visualIntensity
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 1)
+        fixture.quietFrames(40)
+        fixture.emitTap()
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0.5)
+        XCTAssertEqual(fixture.controller.visualIntensity, intensity)
+        XCTAssertTrue(fixture.controller.hasVisibleVisualInterference)
+        XCTAssertTrue(fixture.motion.isRunning)
+        fixture.quietFrames(21)
+        fixture.emitTap()
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0)
+        XCTAssertEqual(fixture.controller.visualIntensity, 0.03)
         XCTAssertFalse(fixture.controller.hasVisibleVisualInterference)
         XCTAssertFalse(fixture.motion.isRunning)
         XCTAssertTrue(fixture.controller.visualEnabled)
@@ -183,6 +197,7 @@ final class RetroEffectsControllerTests: XCTestCase {
         XCTAssertEqual(fixture.controller.visualSeed, seed)
         fixture.controller.setVisualEnabled(false)
         fixture.controller.setVisualEnabled(true)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 1)
         XCTAssertTrue(fixture.controller.hasVisibleVisualInterference)
         XCTAssertTrue(fixture.motion.isRunning)
         XCTAssertEqual(fixture.motion.startCalls, 2)
@@ -255,15 +270,18 @@ final class RetroEffectsControllerTests: XCTestCase {
         fixture.emit(acceleration: 0.5)
         fixture.emit(acceleration: 0)
         fixture.controller.interactionChanged(false)
-        fixture.quietFrames(10)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 1)
+        fixture.quietFrames(40)
         fixture.controller.suppressOwnFeedback()
         fixture.emit(acceleration: 0.5)
         fixture.emit(acceleration: 0)
         XCTAssertEqual(fixture.controller.visualIntensity, initial)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 1)
         fixture.quietFrames(40)
         fixture.emit(acceleration: 0.5)
         fixture.emit(acceleration: 0)
-        XCTAssertEqual(fixture.controller.visualIntensity, initial - 0.15, accuracy: 0.000_001)
+        XCTAssertEqual(fixture.controller.visualIntensity, initial)
+        XCTAssertEqual(fixture.controller.visualAnimationRate, 0.5)
     }
 }
 
@@ -295,6 +313,11 @@ private final class RetroFixture {
 
     func quietFrames(_ count: Int) {
         for _ in 0..<count { emit() }
+    }
+
+    func emitTap() {
+        emit(acceleration: 0.4)
+        emit(acceleration: 0)
     }
 
     func emit(acceleration: Double = 0) {

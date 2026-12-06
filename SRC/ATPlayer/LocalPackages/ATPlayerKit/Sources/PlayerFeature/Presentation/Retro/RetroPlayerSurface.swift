@@ -55,18 +55,19 @@ struct RetroPlayerSurface<Content: View>: View {
             snapshotInterval: 0.5,
             resolutionScale: 0.5,
             parameters: RetroVisualParameters(intensity: retro.visualIntensity, seed: retro.visualSeed,
-                reduceMotion: reduceMotion, dimFlashingLights: dimFlashingLights))
+                reduceMotion: reduceMotion, dimFlashingLights: dimFlashingLights,
+                animationRate: retro.visualAnimationRate))
     }
 
     private var preferredFPS: Int {
         !playback.isPlaying || environment.isLowPowerModeEnabled || environment.thermalState != .nominal ? 15 : 30
     }
 
-    private var noisePresentation: RadioDialNoisePresentation {
+    private var noisePresentation: RetroNoisePolicy {
         let isActive = activity.canUseMotion && playback.isPlaying && !requiresCooling
             && model.radioSettings.isEffectActive && !playback.radioTemporarilyUnavailable
             && !snapshotConfiguration.shouldRun
-        return RadioDialNoisePresentation(
+        return RetroNoisePolicy(
             intensity: playback.radioNoiseAmount,
             isActive: isActive, preferredFPS: preferredFPS,
             reduceMotion: reduceMotion, dimFlashingLights: dimFlashingLights, seed: retro.visualSeed)

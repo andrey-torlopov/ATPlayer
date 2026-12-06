@@ -2,16 +2,59 @@
 
 *[Русский](../ru/releases.md)*
 
+## 1.6.3 — December 6, 2026
+
+App and widget version **1.6.3**, build **11**.
+
+### What's new
+
+- Fixed the player background when the device is turned horizontally.
+- Radio interference is easier to see in the center of the dial. Background noise and bursts are quieter across the entire range. Level 10 now matches the previous level 8.
+- Tap the body of the device once to slow screen roll and flicker to half speed. Tap again to stop the full-screen effect. Interference in the dial follows the radio audio.
+
+## 1.6.2 — December 6, 2026
+
+**1.6.2 (10) was uploaded to App Store Connect.** This build was used for testing. Version 1.6.3 (11) supersedes it for App Review. On the iPhone 17 Pro simulator, the backdrop strips disappeared in both landscape orientations and both themes. The portrait player matched the previous version.
+
+### What's new
+
+- Fixed the player background when the device is turned horizontally.
+- Radio interference is easier to see in the center of the dial. Background noise and bursts are quieter across the entire range. Level 10 now matches the previous level 8.
+- Tap the body of the device once to slow screen roll and flicker to half speed. Tap again to stop the full-screen effect. Interference in the dial follows the radio audio.
+
+## 1.6.1 — December 6, 2026
+
+**1.6.1 (9) was withdrawn on December 6, 2026.** App Review marked the submission **Removed** and the version **Developer Rejected**. App Store Connect had accepted the build for review earlier that day. Version 1.6.2 replaces this build. [App Review submission](https://appstoreconnect.apple.com/apps/6829444190/distribution/reviewsubmissions/details/54768861-8b39-4a7a-bbc5-78651d644bc1)
+
+The app and widget signatures were verified. All 312 distinct tests passed, including the Metal test on the iPhone simulator. Across iOS and macOS, 335 of 335 test executions passed.
+
+### What's new
+
+- Small refinements to the player interface and visual effects make radio interference easier to see in the center of the dial.
+- Background radio noise and bursts of interference are quieter at every level. Level 10 now matches the previous level 8.
+- Gently tap the body of your device once to slow the screen roll and flicker to half speed. A second tap stops the full-screen effect. Radio interference in the dial still follows the audio.
+
 ## 1.6.0 — December 5, 2026
 
-**Status: local preparation.** App and widget versions have been updated to **1.6.0**, build **8**. No build or tests were run during this preparation; no archive was created or uploaded to App Store Connect.
+**Status: Waiting for Review.** Version **1.6.0**, build **8**, was submitted to App Review on **December 5, 2026**; the status was confirmed at **19:17 Moscow time**. App Store Connect showed **1 Item Submitted**, and the submission page confirmed **Items Submitted (1)** and **Waiting for Review**. [View the submission](https://appstoreconnect.apple.com/apps/6829444190/distribution/reviewsubmissions/details/32bc1111-3cdb-4e55-a3e1-091df92a24a4) (account access required).
+
+Automatic release after Apple approval is enabled. Version 1.6.0 is not publicly released yet; version 1.5.0 is marked **Ready for Distribution**. Russian and English release notes were saved and verified after reloading the page.
 
 ### What's new
 
 - Fixed pause-state updates in Live Activity and improved playback resuming through AirPods.
 - Added new radio noise styles, random cycling, and retro visual effects.
 
-The changes were checked against the code. Verification of this version on a physical device with AirPods remains a separate step. Earlier entries below preserve historical release records; their statuses refer to the stated dates.
+### Verification
+
+- ATPlayerKit on the iPhone 17 Pro simulator, iOS 26.5: passed / total = **243 / 243**.
+- RadioNoiseKit on macOS: **45 / 45**; RetroInterferenceKit on macOS: **21 / 21**. All three runs had no failures or skipped tests.
+- Created a signed Release archive and IPA. Verified app and widget signatures, version **1.6.0 (8)**, App Store provisioning and minimum iOS **26.0**.
+- Upload completed at **19:08 Moscow time**; server processing completed, and build 8 was selected and submitted for review.
+
+Logs and confirmation evidence are retained locally under `Artifacts/Release-1.6.0/`. Compiler warnings about Metal resource retention in Sendable closures and UIRequiresFullScreen deprecation did not block the archive; inspection of the affected paths found no race. These checks do not replace physical-device verification of AirPods, Live Activity or GPU behavior.
+
+Earlier entries below preserve historical release records; their statuses refer to the stated dates. As of December 5, version 1.5.0 is Ready for Distribution.
 
 ## 1.5.0 — November 14, 2026
 

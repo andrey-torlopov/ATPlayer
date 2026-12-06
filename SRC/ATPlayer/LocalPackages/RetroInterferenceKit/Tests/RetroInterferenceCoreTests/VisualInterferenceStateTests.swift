@@ -11,25 +11,25 @@ final class VisualInterferenceStateTests: XCTestCase {
         }
     }
 
-    func testEachTapDecreasesNoiseAndRollSpeedWithoutCrossingFloor() {
-        var state = VisualInterferenceState(seed: 77)
-        var previousIntensity = state.intensity
-        var previousSpeed = state.rollSpeed
-        var taps = 0
-        while !state.isMinimal && taps < 10 {
+    func testFirstTapHalvesRollSpeedAndSecondTapSettlesEveryStartingIntensity() {
+        for seed in UInt64(0)...100 {
+            var state = VisualInterferenceState(seed: seed)
+            let start = state
             state.acceptTap()
-            taps += 1
-            XCTAssertLessThan(state.intensity, previousIntensity)
-            XCTAssertLessThan(state.rollSpeed, previousSpeed)
-            XCTAssertGreaterThanOrEqual(state.intensity, VisualInterferenceState.minimumIntensity)
-            previousIntensity = state.intensity
-            previousSpeed = state.rollSpeed
+            XCTAssertEqual(state.rollSpeed, start.rollSpeed / 2, accuracy: 1e-12)
+            XCTAssertEqual(state.animationRate, 0.5)
+            XCTAssertEqual(state.intensity, start.intensity)
+
+            state.acceptTap()
+            XCTAssertTrue(state.isMinimal)
+            XCTAssertEqual(state.animationRate, 0)
+            XCTAssertEqual(state.rollSpeed, 0)
+            let settled = state
+            state.acceptTap()
+            XCTAssertEqual(state, settled)
+            state.reset(seed: seed)
+            XCTAssertEqual(state, start)
         }
-        XCTAssertTrue(state.isMinimal)
-        XCTAssertTrue((4...7).contains(taps))
-        XCTAssertEqual(state.rollSpeed, 0)
-        state.acceptTap()
-        XCTAssertEqual(state.intensity, 0.03)
     }
 
     func testUnavailableMotionCompletesAttemptAndResetStartsNewOne() {

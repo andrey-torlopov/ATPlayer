@@ -15,8 +15,10 @@ constexpr unsigned detectorTaps = 32;
 // Conservative reference for a playing file that begins with digital silence.
 // Once music is audible, its last measured RMS owns the background level.
 constexpr float silentIntroReferenceRMS = 0.02f;
-// UI 10 maps to effective level 7: 0.30 + 0.075 * (7 - 2).
-constexpr float maximumNoiseRatio = 0.675f;
+// Both ATPlayer sliders span RadioNoiseKit input levels 0...8.
+constexpr float radioLevelScale = 8.0f / 10.0f;
+// RadioNoiseKit's noise/reference ratio at input level 8.
+constexpr float maximumNoiseRatio = 0.57f;
 constexpr uint32_t noiseAmountScale = 0x00ffffffu;
 // External 8x, 64-tap reconstruction tests include near-Nyquist sweeps and
 // overloaded square edges. Reserve headroom beyond the internal 4x detector.
@@ -133,8 +135,10 @@ struct RadioDSP {
     void controls() {
         const uint32_t packed = settings.load(std::memory_order_acquire);
         const float previousEffect = requestedEffect;
-        requestedEffect = float(std::min<uint32_t>(10, packed & 255));
-        requestedBackground = std::min(requestedEffect, float((packed >> 8) & 255));
+        const uint32_t effectLevel = std::min<uint32_t>(10, packed & 255);
+        const uint32_t backgroundLevel = std::min(effectLevel, (packed >> 8) & 255);
+        requestedEffect = radioLevelScale * float(effectLevel);
+        requestedBackground = radioLevelScale * float(backgroundLevel);
         if (requestedEffect == 0 && previousEffect > 0) {
             frozenTextureStateValid = RadioTextureBankGetState(textures, &frozenTextureState);
         } else if (requestedEffect > 0 && previousEffect == 0 && frozenTextureStateValid) {

@@ -28,8 +28,8 @@ final class RadioCatalogDSPTests: XCTestCase {
     }
 
     func testNoiseAmountTracksManualBackgroundAtDifferentIntensities() throws {
-        var noiseLevels: [Float] = []
-        for intensity in [Int32(1), 5, 10] {
+        let calibration: [(level: Int32, noiseRatio: Double)] = [(1, 0.112), (5, 0.36), (10, 0.57)]
+        for (intensity, expectedRatio) in calibration {
             let dsp = try makeDSP()
             defer { RadioDSPDestroy(dsp) }
             RadioDSPSetSettings(dsp, intensity, intensity)
@@ -39,18 +39,14 @@ final class RadioCatalogDSPTests: XCTestCase {
             RadioDSPSetTransport(dsp, true)
             var output: (Float, Float) = (0, 0)
             for block in 0..<100 { output = render(dsp, time: Int64(block * 800)) }
-            noiseLevels.append((output.0 + output.1) / 2)
             // Anti-phase music cancels; the unit-RMS constant texture exposes
             // the actual noise/reference ratio independently of settings.
             let audibleRatio = Double((output.0 + output.1) / 2) / 0.2
-            XCTAssertEqual(RadioDSPNoiseAmount(dsp), audibleRatio / 0.675, accuracy: 0.001)
+            XCTAssertEqual(audibleRatio, expectedRatio, accuracy: 0.001)
+            XCTAssertEqual(RadioDSPNoiseAmount(dsp), audibleRatio / 0.57, accuracy: 0.001)
             XCTAssertEqual(RadioDSPInterferenceCount(dsp), 0)
             XCTAssertGreaterThan(output.0 - output.1, 0, "Music stays present with the selected background")
         }
-        XCTAssertGreaterThan(noiseLevels[0], 0)
-        XCTAssertLessThan(noiseLevels[0], noiseLevels[1])
-        XCTAssertLessThan(noiseLevels[1], noiseLevels[2])
-        XCTAssertEqual(noiseLevels[0], 0.028, accuracy: 0.0001)
     }
 
     func testNoiseAmountTracksActualRandomEnvelopeWithUnchangedSettings() throws {

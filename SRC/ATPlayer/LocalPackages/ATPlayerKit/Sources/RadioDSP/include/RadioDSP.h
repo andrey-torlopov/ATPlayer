@@ -38,7 +38,7 @@ bool RadioDSPGetSourceState(const RadioDSP *dsp, RadioDSPSourceState *state);
 bool RadioDSPRestoreSourceState(RadioDSP *dsp, const RadioDSPSourceState *state);
 
 /// One control-thread writer; render reads bounded atomic snapshots, never waits.
-/// Both levels use the 0...10 intensity scale. Background is clamped to main.
+/// Both 0...10 sliders span generator inputs 0...8. Background is clamped to main.
 void RadioDSPSetSettings(RadioDSP *dsp, int32_t effect, int32_t background);
 void RadioDSPSetTransport(RadioDSP *dsp, bool active);
 /// Updates the remaining track time without interrupting the current radio event.
@@ -51,7 +51,7 @@ void RadioDSPResetReception(RadioDSP *dsp, double remainingSeconds);
 bool RadioDSPProcess(RadioDSP *dsp, float *left, float *right, uint32_t frames, int64_t sampleTime);
 int64_t RadioDSPRenderedSampleTime(const RadioDSP *dsp);
 RadioDSPPhase RadioDSPCurrentPhase(const RadioDSP *dsp);
-/// Lock-free last-rendered noise envelope / maximum ratio (0.675), bounded 0...1.
+/// Lock-free last-rendered noise envelope / maximum ratio (0.57), bounded 0...1.
 /// Not a PCM peak meter. Zero for null, stopped/bypassed DSP, absent audible
 /// reference, and after Stop/Play until the new transport has rendered.
 double RadioDSPNoiseAmount(const RadioDSP *dsp);

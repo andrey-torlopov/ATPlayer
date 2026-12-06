@@ -32,8 +32,10 @@ struct RetroActivity: Equatable {
 @MainActor
 final class RetroEffectsController: ObservableObject {
     @Published private(set) var visualEnabled: Bool
-    @Published private(set) var visualIntensity: Double
-    @Published private(set) var visualSeed: UInt64
+    @Published private var visual: VisualInterferenceState
+    var visualIntensity: Double { visual.intensity }
+    var visualSeed: UInt64 { visual.seed }
+    var visualAnimationRate: Double { visual.animationRate }
     @Published private(set) var motionUnavailable = false
     @Published private(set) var visualUnavailable = false
     @Published private(set) var frameRevision: UInt64 = 0
@@ -43,7 +45,6 @@ final class RetroEffectsController: ObservableObject {
     private let now: () -> TimeInterval
     private let startsWatchdog: Bool
     private var taps = TapDetector()
-    private var visual: VisualInterferenceState
     private var activity = RetroActivity()
     private var watchdog: AnyCancellable?
     private var isTouching = false
@@ -71,9 +72,7 @@ final class RetroEffectsController: ObservableObject {
         preferences = RadioPreferences(defaults: defaults)
         visualEnabled = preferences.visualInterferenceEnabled
         let seed = UInt64.random(in: 1...UInt64.max)
-        visualSeed = seed
         visual = VisualInterferenceState(seed: seed)
-        visualIntensity = visual.intensity
     }
 
     func setVisualEnabled(_ enabled: Bool) {
@@ -83,9 +82,7 @@ final class RetroEffectsController: ObservableObject {
         visualUnavailable = false
         if enabled {
             motionUnavailable = false
-            visualSeed = UInt64.random(in: 1...UInt64.max)
-            visual.reset(seed: visualSeed)
-            visualIntensity = visual.intensity
+            visual.reset(seed: UInt64.random(in: 1...UInt64.max))
             taps.reset()
         }
         invalidateFrame()
@@ -167,7 +164,6 @@ final class RetroEffectsController: ObservableObject {
         if isTouching { taps.suppress(until: sample.timestamp + Self.interactionSuppression) }
         if taps.process(sample) {
             visual.acceptTap()
-            visualIntensity = visual.intensity
             if !hasVisibleVisualInterference { stop() }
         }
     }
@@ -183,9 +179,8 @@ final class RetroEffectsController: ObservableObject {
 
     private func handleUnavailable() {
         if !motionUnavailable { motionUnavailable = true }
-        if visualEnabled {
+        if visualEnabled && !visual.isMinimal {
             visual.settleAtMinimum()
-            if visualIntensity != visual.intensity { visualIntensity = visual.intensity }
         }
         // The visual attempt is complete at the cutoff; no consumer remains to retry motion.
         stop()

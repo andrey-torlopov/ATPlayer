@@ -84,7 +84,7 @@ final class RadioDSPTests: XCTestCase {
                 XCTAssertFalse(silent, "A newly playing silent file has its requested background")
                 XCTAssertTrue(left.prefix(Int(RadioDSPLatencyFrames())).allSatisfy { $0 == 0 })
                 XCTAssertEqual(left, right, "Old anti-phase music must not survive Stop")
-                XCTAssertLessThanOrEqual(left.map(abs).max() ?? 1, 0.02 * 0.675 + 0.000001,
+                XCTAssertLessThanOrEqual(left.map(abs).max() ?? 1, 0.02 * 0.57 + 0.000001,
                   "Only the new silent-intro reference may remain, never the old music RMS tail")
             }
             XCTAssertEqual(RadioDSPInterferenceCount(dsp), 0)
@@ -194,8 +194,9 @@ final class RadioDSPTests: XCTestCase {
     func testInterferenceAbsorbsMusicAtRequestedDepthAndReturnsToUnattenuatedMusicWithNoiseBed() throws {
         let sampleRate = 8_000.0
         let levels: [Int32] = [1, 2, 5, 8, 10]
-        let expectedGains = [0.895, 0.83, 0.6875, 0.53, 0.425]
+        let expectedGains = [0.916, 0.844, 0.74, 0.614, 0.53]
         var firstEventCounts: [UInt64] = []
+        var previousPlateauNoisePower = 0.0
         for (level, expectedGain) in zip(levels, expectedGains) {
             let dsp = try XCTUnwrap(RadioDSPCreate(sampleRate, 2, 71))
             defer { RadioDSPDestroy(dsp) }
@@ -209,7 +210,6 @@ final class RadioDSPTests: XCTestCase {
             let delay = Int(RadioDSPLatencyFrames())
             var minimumGain = 1.0
             var plateauNoiseEnergy = 0.0
-            var plateauMusicEnergy = 0.0
             var plateauFrames = 0
             for i in (delay + 8_000)..<input.count {
                 let original = Double(input[i - delay])
@@ -220,13 +220,14 @@ final class RadioDSPTests: XCTestCase {
                 minimumGain = min(minimumGain, gain)
                 if abs(gain - expectedGain) < 0.0001 {
                     plateauNoiseEnergy += noise * noise
-                    plateauMusicEnergy += music * music
                     plateauFrames += 1
                 }
             }
             XCTAssertEqual(minimumGain, expectedGain, accuracy: 0.0001)
             XCTAssertGreaterThan(plateauFrames, 7_000)
-            if level == 10 { XCTAssertGreaterThan(plateauNoiseEnergy, plateauMusicEnergy, "Noise must dominate remaining music during plateau") }
+            let plateauNoisePower = plateauNoiseEnergy / Double(plateauFrames)
+            XCTAssertGreaterThan(plateauNoisePower, previousPlateauNoisePower, "Event peaks grow with the selected level")
+            previousPlateauNoisePower = plateauNoisePower
             for interval in [8_000..<16_000, 112_000..<120_000] {
                 var bedEnergy = 0.0
                 for i in interval {
@@ -312,7 +313,7 @@ final class RadioDSPTests: XCTestCase {
                 XCTAssertEqual(dryNoise, 0, accuracy: 0.000001)
                 idleEnergy += Double(bedNoise) * Double(bedNoise)
             }
-            if abs(gain - 0.425) < 0.000001 {
+            if abs(gain - 0.53) < 0.000001 {
                 plateauFrames += 1
                 XCTAssertEqual(dryNoise, bedNoise, accuracy: 0.000001)
             }

@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <SwiftUI/SwiftUI_Metal.h>
 using namespace metal;
 
 struct RetroVertex {
@@ -26,6 +27,10 @@ static float retro_hash(float2 p, float seed) {
     return fract((q.x + q.y) * q.z);
 }
 
+static float retro_row_shift(float row, float time, float seed) {
+    return 2 * (retro_hash(float2(row, floor(time * 16)), seed) - 0.5);
+}
+
 static float2 oriented_uv(float2 uv, int orientation) {
     if (orientation == 1) return float2(uv.y, 1 - uv.x);
     if (orientation == 2) return 1 - uv;
@@ -48,8 +53,7 @@ fragment float4 retro_interference_fragment(RetroVertex in [[stage_in]],
 
     float row = floor(in.uv.y * outputSize.y);
     // Residual displacement is zero; a tuned image retains the real control positions.
-    float jitterPixels = (retro_hash(float2(row, floor(time * 16)), u.damage.w) - 0.5)
-                       * 28 * strength;
+    float jitterPixels = retro_row_shift(row, time, u.damage.w) * 14 * strength;
     distortedUV.x += jitterPixels / outputSize.x;
     float4 original = picture.sample(imageSampler, oriented_uv(originalUV, int(u.dimensions.z)));
     float4 disturbed = picture.sample(imageSampler, oriented_uv(distortedUV, int(u.dimensions.z)));
@@ -74,13 +78,8 @@ struct RetroNoiseUniforms {
     float4 dimensions;  // output width, output height, unused, unused
 };
 
-// Transparent audio feedback. It samples no picture and never displaces the live spectrum.
-fragment float4 retro_noise_overlay_fragment(RetroVertex in [[stage_in]],
-                                             constant RetroNoiseUniforms &u [[buffer(0)]]) {
-    float strength = clamp(u.grain.x, 0.0, 1.0);
-    float time = u.grain.w > 0.5 ? 0 : u.grain.y;
-    float2 pixel = floor(in.uv * max(u.dimensions.xy, float2(1)));
-    float grain = retro_hash(pixel + float2(floor(time * 24), floor(time * 11)), u.grain.z);
+static float4 retro_grain(float2 pixel, float time, float seed, float strength) {
+    float grain = retro_hash(pixel + float2(floor(time * 24), floor(time * 11)), seed);
     float fleck = smoothstep(0.88 - 0.3 * strength, 1.0, grain);
     float whiteAlpha = fleck * 0.585 * strength;
     // Sparse dark flecks keep the same grain readable over a light-themed spectrum.
@@ -90,4 +89,25 @@ fragment float4 retro_noise_overlay_fragment(RetroVertex in [[stage_in]],
     float alpha = clamp(whiteAlpha + darkAlpha, 0.0, 1.0);
     float3 premultiplied = float3(0.96) * whiteAlpha + float3(0.22) * darkAlpha;
     return float4(premultiplied, alpha);
+}
+
+fragment float4 retro_noise_overlay_fragment(RetroVertex in [[stage_in]],
+                                             constant RetroNoiseUniforms &u [[buffer(0)]]) {
+    float2 pixel = floor(in.uv * max(u.dimensions.xy, float2(1)));
+    return retro_grain(pixel, u.grain.w > 0.5 ? 0 : u.grain.y, u.grain.z, saturate(u.grain.x));
+}
+
+[[ stitchable ]] half4 retro_dial_interference(float2 position, SwiftUI::Layer dial,
+                                               float strength, float time, float seed,
+                                               float pixelScale, float maxShift) {
+    float2 pixel = floor(position * pixelScale);
+    float offset = retro_row_shift(pixel.y, time, seed) * maxShift;
+    half4 color = dial.sample(position + float2(offset, 0));
+    if (maxShift > 0) {
+        float scanline = 0.5 + 0.5 * cos(position.y * pixelScale * 3.14159265);
+        color.rgb *= half(1 - scanline * 0.065 * strength);
+    }
+    half4 grain = half4(retro_grain(pixel, time, seed, strength));
+    color.rgb = color.rgb * (1 - grain.a) + grain.rgb * color.a;
+    return color;
 }

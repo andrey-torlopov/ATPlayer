@@ -1,6 +1,7 @@
 import AppLocalization
 import LibraryDomain
 import PlaybackDomain
+import RetroInterferenceVisual
 import SwiftUI
 
 struct RadialPlayerV1: View {
@@ -9,6 +10,8 @@ struct RadialPlayerV1: View {
     @Environment(\.playerThemeV1) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.radioDialNoise) private var radioNoise
+    @State private var dialIsVisible = false
     @GestureState private var seekPreview: TimeInterval?
     @State private var seekFeedbackTrigger = false
     @State private var lastSeekFeedbackStep: Int?
@@ -54,31 +57,6 @@ struct RadialPlayerV1: View {
                             .frame(width: side * 0.66, height: side * 0.66)
                     }
 
-                RadioDialNoise()
-                    .frame(width: side * 0.58, height: side * 0.58)
-                    .clipShape(Circle())
-
-                Circle()
-                    .stroke(theme.inset, lineWidth: 3)
-                    .frame(width: side * 0.61, height: side * 0.61)
-
-                Circle()
-                    .trim(from: 0, to: progress)
-                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: side * 0.61, height: side * 0.61)
-
-                if duration > 0 {
-                    Circle()
-                        .fill(theme.accent)
-                        .frame(width: 8, height: 8)
-                        .overlay { Circle().strokeBorder(theme.elevated, lineWidth: 1.5) }
-                        .offset(
-                            x: sin(progress * 2 * .pi) * side * 0.305,
-                            y: -cos(progress * 2 * .pi) * side * 0.305
-                        )
-                }
-
                 VStack(spacing: 8) {
                     if side >= 220 {
                         Text(playback.isPlaying ? L10n.text("ВОСПРОИЗВЕДЕНИЕ") : (duration > 0 ? L10n.text("ПАУЗА") : L10n.text("АУДИОПЛЕЕР")))
@@ -100,7 +78,33 @@ struct RadialPlayerV1: View {
                         .foregroundStyle(theme.textSecondary)
                 }
                 .frame(width: side * 0.51)
+                .frame(width: side * 0.58, height: side * 0.58)
+                .background(theme.surface)
+                .retroDialInterference(radioNoise, isVisible: dialIsVisible)
+                .clipShape(Circle())
+                .onScrollVisibilityChange(threshold: 0.01) { dialIsVisible = $0 }
                 .allowsHitTesting(false)
+
+                Circle()
+                    .stroke(theme.inset, lineWidth: 3)
+                    .frame(width: side * 0.61, height: side * 0.61)
+
+                Circle()
+                    .trim(from: 0, to: progress)
+                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: side * 0.61, height: side * 0.61)
+
+                if duration > 0 {
+                    Circle()
+                        .fill(theme.accent)
+                        .frame(width: 8, height: 8)
+                        .overlay { Circle().strokeBorder(theme.elevated, lineWidth: 1.5) }
+                        .offset(
+                            x: sin(progress * 2 * .pi) * side * 0.305,
+                            y: -cos(progress * 2 * .pi) * side * 0.305
+                        )
+                }
 
                 RingHitShapeV1()
                     .fill(.clear, style: FillStyle(eoFill: true))

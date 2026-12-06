@@ -200,8 +200,9 @@ public final class RetroMetalRenderer: NSObject, MTKViewDelegate {
             if abs(displayedIntensity - desired) < 0.0001 { displayedIntensity = desired }
             let strength = max(0, min(1, (displayedIntensity - 0.03) / 0.97))
             let direction: Double = parameters.seed & 1 == 0 ? 1 : -1
-            rollPhase = (rollPhase + direction * 1.5 * strength * delta).truncatingRemainder(dividingBy: 1)
-            elapsedTime += delta
+            let animationDelta = parameters.animationDelta(for: delta)
+            rollPhase = (rollPhase + direction * 1.5 * strength * animationDelta).truncatingRemainder(dividingBy: 1)
+            elapsedTime += animationDelta
             if strength == 0 { rollPhase = 0 }
         }
         var uniforms = Uniforms(

@@ -51,9 +51,10 @@ struct RadioSettingsView: View {
             Toggle(L10n.text("Визуальные помехи"), isOn: Binding(
                 get: { retro.visualEnabled }, set: retro.setVisualEnabled))
                 .accessibilityIdentifier("retro-visual-interference")
-            Text(L10n.text("Слегка постучите по корпусу телефона, чтобы настроить изображение"))
+            Text(L10n.text("Слегка стукните по корпусу устройства, чтобы вдвое замедлить прокрутку и мерцание экрана. Стукните ещё раз, чтобы остановить полноэкранный эффект. Помехи в круге следуют за звуком радио."))
                 .font(.footnote)
                 .foregroundStyle(secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if retro.motionUnavailable {
                 Label(L10n.text("Датчик движения временно недоступен"), systemImage: "exclamationmark.triangle")

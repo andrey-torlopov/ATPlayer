@@ -8,13 +8,20 @@ public struct RetroVisualParameters: Equatable, Sendable {
     public var seed: UInt64
     public var reduceMotion: Bool
     public var dimFlashingLights: Bool
+    public var animationRate: Double
 
     public init(intensity: Double, seed: UInt64, reduceMotion: Bool = false,
-                dimFlashingLights: Bool = false) {
+                dimFlashingLights: Bool = false, animationRate: Double = 1) {
         self.intensity = intensity
         self.seed = seed
         self.reduceMotion = reduceMotion
         self.dimFlashingLights = dimFlashingLights
+        self.animationRate = animationRate
+    }
+
+    func animationDelta(for elapsed: TimeInterval) -> TimeInterval {
+        guard !usesStaticPicture, animationRate.isFinite else { return 0 }
+        return elapsed * min(1, max(0, animationRate))
     }
 
     public var usesStaticPicture: Bool { reduceMotion || dimFlashingLights }
